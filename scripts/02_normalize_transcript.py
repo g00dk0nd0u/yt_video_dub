@@ -26,7 +26,10 @@ def main(argv: list[str] | None = None) -> int:
     paths = build_job_paths(args.output_dir, args.job_id)
     raw_path = paths.resolve_transcript_json_path()
     payload = json.loads(raw_path.read_text(encoding="utf-8"))
-    units = normalize_segments(payload.get("segments", []))
+    units = normalize_segments(
+        payload.get("segments", []),
+        is_generated=payload.get("is_generated") is True,
+    )
     if not units:
         raise RuntimeError("Raw transcript did not produce any normalized utterances.")
     output = {

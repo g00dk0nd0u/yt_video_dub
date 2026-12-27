@@ -12,7 +12,7 @@ def test_overlapping_rolling_captions_form_non_overlapping_sentences():
         _segment(3, 7.120, 12.160, "repeating yourself."),
         _segment(4, 9.519, 13.840, "Every PR review, starts again."),
     ]
-    units = normalize_segments(raw)
+    units = normalize_segments(raw, is_generated=True)
     assert len(units) == 2
     assert units[0]["source_end"] == 9.519
     assert units[0]["source_end"] <= units[1]["source_start"]
@@ -24,8 +24,32 @@ def test_rolling_caption_words_do_not_multiply():
         _segment(1, 0, 2, "We build reliable"),
         _segment(2, 1, 3, "We build reliable systems."),
     ]
-    units = normalize_segments(raw)
+    units = normalize_segments(raw, is_generated=True)
     assert units[0]["source_text"] == "We build reliable systems."
+
+
+def test_manual_captions_preserve_repeated_words_and_phrases():
+    raw = [
+        _segment(1, 0, 1, "Is that right?"),
+        _segment(2, 1, 2, "Right."),
+        _segment(3, 2, 3, "on the"),
+        _segment(4, 3, 4, "the new"),
+        _segment(5, 8, 10, "Same sentence."),
+        _segment(6, 15, 17, "Same sentence."),
+    ]
+    units = normalize_segments(raw, min_tts_unit_seconds=0)
+    assert " ".join(unit["source_text"] for unit in units) == (
+        "Is that right? Right. on the the new Same sentence. Same sentence."
+    )
+
+
+def test_generated_short_overlap_does_not_delete_independent_speech():
+    raw = [
+        _segment(1, 0, 2, "Is that right?"),
+        _segment(2, 1, 3, "Right."),
+    ]
+    units = normalize_segments(raw, is_generated=True, min_tts_unit_seconds=0)
+    assert " ".join(unit["source_text"] for unit in units) == "Is that right? Right."
 
 
 def test_fragmented_sentence_is_joined_and_has_valid_duration():
@@ -62,7 +86,7 @@ def test_real_caption_regression_uses_in_caption_sentence_timing():
         _segment(12, 26.320, 30.599, "automatically whenever it's relevant."),
     ]
 
-    units = normalize_segments(raw)
+    units = normalize_segments(raw, is_generated=True)
     texts = [unit["source_text"] for unit in units]
     first = texts.index("Every time you explain your team's coding standards to Claude, you're repeating yourself.")
     review = texts.index("Every PR review, you redescribe how you want feedback structured.")
