@@ -2,35 +2,11 @@
   "version": "2.0.0",
   "tasks": [
     {
-      "label": "yt_video_dub: rebuild all TTS + dub audio",
+      "label": "yt_video_dub: run YouTube dub workflow",
       "type": "shell",
       "command": ".venv/bin/python",
       "args": [
-        "user_tools/run_rebuild_all.py"
-      ],
-      "options": {
-        "cwd": "${workspaceFolder}"
-      },
-      "problemMatcher": []
-    },
-    {
-      "label": "yt_video_dub: resume TTS + dub audio",
-      "type": "shell",
-      "command": ".venv/bin/python",
-      "args": [
-        "user_tools/run_resume.py"
-      ],
-      "options": {
-        "cwd": "${workspaceFolder}"
-      },
-      "problemMatcher": []
-    },
-    {
-      "label": "yt_video_dub: rebuild range 7-20",
-      "type": "shell",
-      "command": ".venv/bin/python",
-      "args": [
-        "user_tools/run_rebuild_range.py"
+        "user_tools/00_dub_youtube.py"
       ],
       "options": {
         "cwd": "${workspaceFolder}"

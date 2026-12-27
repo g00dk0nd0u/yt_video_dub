@@ -12,7 +12,19 @@ python -m pip install --upgrade pip setuptools wheel
 pip install -r requirements.txt
 ```
 
+Development and CI tests use `pip install -r requirements-dev.txt`.
+
 Codex CLI をインストールし、ChatGPT アカウントで sign in してください。翻訳用の有料 API、API key、local LLM は不要です。`ffmpeg` と `ffprobe` は PATH 上に必要です。Whisper fallback は未実装です。
+
+YouTube の source 取得には `yt-dlp[default]` の EJS challenge solver と Deno JavaScript
+runtime が必要です。Deno 2.3.0 以降をインストールし、`deno` が PATH から起動できる状態にして
+ください。初回 source 取得前に Deno と yt-dlp のバージョンを offline preflight で確認します。
+準備中の短い診断で未対応環境を案内し、メディア取得をテストすることはありません。
+
+```bash
+deno --version
+python -m yt_dlp --version
+```
 
 ## Default workflow
 
@@ -29,6 +41,13 @@ YouTube URL または bare video ID（例: `OEkxKdhtQng`）を一度入力する
 5. Audio QA
 6. codec-compatible mux
 7. `output/<video_id>/dubbed_video.mp4` を生成
+
+通常翻訳の既定モデルは GPT-6 Luna (`gpt-6-luna`) です。対話メニューで Enter を押した場合も
+同じ既定を使います。GPT-6.1 Terra、GPT-6.2 Sol、GPT-6.3 Astra は明示選択できます。
+同トークン数での購入クレジット価格差は、実際の使用量や翻訳品質の保証ではありません。
+
+YouTube からの取得は、利用者が所有するか、処理許諾を得た素材に限ってください。アクセス制限の
+回避や認証情報を使った取得は行いません。
 
 音声は `--voice` で変更できます。診断情報は job ごとの `output/<video_id>/.cache/diagnostic.json` です。成功時は final video、diagnostic、source audio だけを残し、失敗時は `.cache/work/` に調査用の作業状態を残します。古い job の削除には `python user_tools/99_cleanup.py` を使います。
 

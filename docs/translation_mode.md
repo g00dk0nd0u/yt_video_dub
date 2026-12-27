@@ -19,6 +19,8 @@ This document is for the translation step only. Keep general development rules i
 - Preserve segment ID, start, end, and duration values exactly; never edit them to
   make a translation fit.
 - Keep the original ordering.
+- `context.json` is read-only adjacent source context. Use it only to resolve continuity and
+  terminology; translate only the current input chunk. Segment `duration` is the target speech time.
 
 ## Content Rules
 

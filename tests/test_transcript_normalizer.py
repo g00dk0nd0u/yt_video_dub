@@ -47,9 +47,13 @@ def test_generated_short_overlap_does_not_delete_independent_speech():
     raw = [
         _segment(1, 0, 2, "Is that right?"),
         _segment(2, 1, 3, "Right."),
+        _segment(3, 4, 5, "Same sentence."),
+        _segment(4, 9, 10, "Same sentence."),
     ]
     units = normalize_segments(raw, is_generated=True, min_tts_unit_seconds=0)
-    assert " ".join(unit["source_text"] for unit in units) == "Is that right? Right."
+    assert " ".join(unit["source_text"] for unit in units) == (
+        "Is that right? Right. Same sentence. Same sentence."
+    )
 
 
 def test_fragmented_sentence_is_joined_and_has_valid_duration():

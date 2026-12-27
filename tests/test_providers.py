@@ -65,15 +65,16 @@ def test_codex_validation_and_isolation(tmp_path, monkeypatch, mode):
         metadata = codex_cli.translate_job(
             input_dir=input_dir, output_dir=output_dir, manifest_path=manifest,
             rules_path=rules, runner=runner)
-        assert metadata == {"provider": "codex_cli", "model": None,
-                            "chunk_count": 1, "status": "completed"}
+        assert metadata == {"provider": "codex_cli", "model": "gpt-6-luna",
+                            "chunk_count": 1, "cache_hits": 0, "cache_misses": 1,
+                            "status": "completed"}
         assert json.loads((output_dir / "chunk_0001.txt").read_text())["text"] == "こんにちは"
         assert observed["workspace"] != input_dir.parents[1]
         assert "--skip-git-repo-check" in observed["command"]
         assert observed["command"][observed["command"].index("-C") + 1] == str(
             observed["workspace"]
         )
-        assert "--model" not in observed["command"]
+        assert observed["command"][observed["command"].index("--model") + 1] == "gpt-6-luna"
     else:
         with pytest.raises(codex_cli.CodexTranslationError):
             codex_cli.translate_job(input_dir=input_dir, output_dir=output_dir,
@@ -133,7 +134,144 @@ def test_codex_reports_progress_per_chunk(tmp_path, monkeypatch):
     assert observed_inputs == [["chunk_0001.txt"], ["chunk_0002.txt"]]
 
 
-@pytest.mark.parametrize("model", ["gpt-5.6-luna", "future-model-test"])
+def test_codex_translation_batches_250_segments_into_five_calls_and_reuses_cache(tmp_path, monkeypatch):
+    from providers.translation import codex_cli
+
+    input_dir = tmp_path / "input"
+    output_dir = tmp_path / "output"
+    input_dir.mkdir()
+    chunks = []
+    for chunk_index in range(5):
+        filename = f"chunk_{chunk_index + 1:04}.txt"
+        rows = [
+            {"segment_id": f"u{chunk_index * 50 + offset}",
+             "start": chunk_index * 50 + offset, "end": chunk_index * 50 + offset + 1,
+             "duration": 1, "text": f"source {chunk_index * 50 + offset}"}
+            for offset in range(50)
+        ]
+        (input_dir / filename).write_text(
+            "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        chunks.append({"file": filename})
+    manifest = input_dir / "manifest.json"
+    manifest.write_text(json.dumps({"total_segments": 250, "chunks": chunks}), encoding="utf-8")
+    rules = tmp_path / "rules.md"
+    rules.write_text("rules", encoding="utf-8")
+    monkeypatch.setattr(codex_cli.shutil, "which", lambda _: "/usr/bin/codex")
+    calls = []
+    contexts = []
+
+    def runner(command, **kwargs):
+        workspace = Path(kwargs["cwd"])
+        contexts.append(json.loads((workspace / "context.json").read_text(encoding="utf-8")))
+        source_file = next((workspace / "input").iterdir())
+        calls.append(source_file.name)
+        translated = [
+            dict(row, text="翻訳") for row in
+            codex_cli.load_jsonl(source_file)
+        ]
+        (workspace / "output" / source_file.name).write_text(
+            "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in translated),
+            encoding="utf-8",
+        )
+        return type("Result", (), {"returncode": 0})()
+
+    first = codex_cli.translate_job(input_dir=input_dir, output_dir=output_dir,
+                                    manifest_path=manifest, rules_path=rules, runner=runner,
+                                    context_title="Lesson title")
+    assert len(calls) == 5
+    assert first["cache_misses"] == 5
+    assert contexts[0]["title"] == "Lesson title"
+    assert len(contexts[0]["next_source"]) == 2
+    assert json.loads(next((output_dir / ".codex_cache").glob("*.json")).read_text())["content"]
+    second = codex_cli.translate_job(input_dir=input_dir, output_dir=output_dir,
+                                     manifest_path=manifest, rules_path=rules, runner=runner,
+                                     context_title="Lesson title")
+    assert len(calls) == 5
+    assert second["cache_hits"] == 5
+
+    changed_path = input_dir / "chunk_0003.txt"
+    rows = codex_cli.load_jsonl(changed_path)
+    rows[25]["text"] = "updated source"
+    changed_path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    third = codex_cli.translate_job(input_dir=input_dir, output_dir=output_dir,
+                                    manifest_path=manifest, rules_path=rules, runner=runner,
+                                    context_title="Lesson title")
+    assert len(calls) == 6
+    assert third["cache_hits"] == 4
+    assert third["cache_misses"] == 1
+
+    model_changed = codex_cli.translate_job(input_dir=input_dir, output_dir=output_dir,
+                                            manifest_path=manifest, rules_path=rules,
+                                            runner=runner, context_title="Lesson title",
+                                            model="gpt-6.1-terra")
+    assert len(calls) == 11
+    assert model_changed["cache_hits"] == 0
+    rules.write_text("changed rules", encoding="utf-8")
+    rules_changed = codex_cli.translate_job(input_dir=input_dir, output_dir=output_dir,
+                                            manifest_path=manifest, rules_path=rules,
+                                            runner=runner, context_title="Lesson title",
+                                            model="gpt-6.1-terra")
+    assert len(calls) == 16
+    assert rules_changed["cache_misses"] == 5
+    context_changed = codex_cli.translate_job(input_dir=input_dir, output_dir=output_dir,
+                                              manifest_path=manifest, rules_path=rules,
+                                              runner=runner, context_title="Other title",
+                                              model="gpt-6.1-terra")
+    assert len(calls) == 21
+    assert context_changed["cache_misses"] == 5
+
+
+def test_codex_partial_resume_keeps_old_outputs_and_reuses_successful_cache(tmp_path, monkeypatch):
+    from providers.translation import codex_cli
+
+    input_dir, output_dir, manifest, rules, source = _translation_job(tmp_path)
+    second = dict(source, segment_id="u2", start=1.0, end=2.0, text="world")
+    (input_dir / "chunk_0002.txt").write_text(json.dumps(second) + "\n")
+    manifest.write_text(json.dumps({"total_segments": 2, "chunks": [
+        {"file": "chunk_0001.txt"}, {"file": "chunk_0002.txt"}
+    ]}))
+    output_dir.mkdir()
+    old_output = json.dumps(dict(source, text="previous good output")) + "\n"
+    (output_dir / "chunk_0001.txt").write_text(old_output)
+    monkeypatch.setattr(codex_cli.shutil, "which", lambda _: "/usr/bin/codex")
+    first_calls = []
+
+    def failing_runner(command, **kwargs):
+        workspace = Path(kwargs["cwd"])
+        name = next((workspace / "input").iterdir()).name
+        first_calls.append(name)
+        if name == "chunk_0002.txt":
+            return type("Result", (), {"returncode": 1})()
+        (workspace / "output" / name).write_text(
+            json.dumps(dict(source, text="new translation")) + "\n")
+        return type("Result", (), {"returncode": 0})()
+
+    with pytest.raises(codex_cli.CodexTranslationError):
+        codex_cli.translate_job(input_dir=input_dir, output_dir=output_dir,
+                                manifest_path=manifest, rules_path=rules, runner=failing_runner)
+    assert first_calls == ["chunk_0001.txt", "chunk_0002.txt"]
+    assert (output_dir / "chunk_0001.txt").read_text() == old_output
+
+    retry_calls = []
+
+    def retry_runner(command, **kwargs):
+        workspace = Path(kwargs["cwd"])
+        name = next((workspace / "input").iterdir()).name
+        retry_calls.append(name)
+        item = second if name == "chunk_0002.txt" else source
+        (workspace / "output" / name).write_text(
+            json.dumps(dict(item, text="translated")) + "\n")
+        return type("Result", (), {"returncode": 0})()
+
+    result = codex_cli.translate_job(input_dir=input_dir, output_dir=output_dir,
+                                     manifest_path=manifest, rules_path=rules, runner=retry_runner)
+    assert retry_calls == ["chunk_0002.txt"]
+    assert result["cache_hits"] == 1
+    assert result["cache_misses"] == 1
+    assert json.loads((output_dir / "chunk_0001.txt").read_text())["text"] == "new translation"
+
+
+@pytest.mark.parametrize("model", ["gpt-6.2-sol", "future-model-test"])
 def test_codex_model_is_passed_as_argv_and_recorded(tmp_path, monkeypatch, model):
     from providers.translation import codex_cli
 

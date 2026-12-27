@@ -25,6 +25,13 @@ def test_phase1_dynamic_loader_imports_current_pipeline_modules():
         assert sys.modules[module.__name__] is module
 
 
+def test_translation_chunk_default_is_50_and_remains_configurable():
+    parser = run_prepare.build_parser()
+    args = parser.parse_args(["--youtube-url", "video"])
+    assert args.chunk_size == 50
+    assert parser.parse_args(["--local-video", "video.mp4", "--chunk-size", "25"]).chunk_size == 25
+
+
 def test_youtube_source_and_transcript_are_prepared_in_parallel(monkeypatch, tmp_path):
     barrier = threading.Barrier(2)
     calls = []

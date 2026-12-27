@@ -351,6 +351,7 @@ def main(argv: list[str] | None = None) -> int:
         wav_writer.writeframes(bytes(output_frames))
 
     output_manifest = {
+        "schema_version": 1,
         "job_id": args.job_id,
         "source_manifest": paths.rel_to_job(manifest_path),
         "output_wav": paths.rel_to_job(output_wav_path),

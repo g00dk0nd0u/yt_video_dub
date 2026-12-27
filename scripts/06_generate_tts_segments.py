@@ -350,6 +350,7 @@ def _write_manifest(
     run_metrics: dict[str, Any],
 ) -> None:
     payload = {
+        "schema_version": 1,
         "job_id": job_id,
         "tts_provider": "aivis",
         "voice": str(speaker_id),
@@ -675,6 +676,7 @@ def main(argv: list[str] | None = None) -> int:
         item for item in manifest_items
         if item.get("index") in {index for index, _segment in process_segments}
     ]))
+    run_metrics["failed_units"] = 0
     run_metrics["manifest_counts"] = _fit_counts(manifest_items)
     for field in ("audio_query_wall_seconds", "synthesis_wall_seconds"):
         run_metrics[field] = round(run_metrics[field], 6)

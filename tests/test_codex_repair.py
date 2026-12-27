@@ -64,7 +64,7 @@ def test_repair_prompt_prioritizes_spoken_duration_and_japanese_shortening(tmp_p
     assert "よね" in prompt
 
 
-@pytest.mark.parametrize("model", [None, "gpt-5.6-luna", "future-model-test"])
+@pytest.mark.parametrize("model", [None, "gpt-6.1-terra", "future-model-test"])
 def test_repair_model_argument(tmp_path, model):
     source, output, manifest, retry, rules = _job(tmp_path)
     commands = []
@@ -77,7 +77,7 @@ def test_repair_model_argument(tmp_path, model):
     repair_translations(retry_path=retry, input_dir=source, output_dir=output,
         manifest_path=manifest, rules_path=rules, codex_bin="python", runner=capture, model=model)
     if model is None:
-        assert "--model" not in commands[0]
+        assert commands[0][commands[0].index("--model") + 1] == "gpt-6-luna"
     else:
         assert commands[0][commands[0].index("--model") + 1] == model
 

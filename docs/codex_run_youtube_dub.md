@@ -20,6 +20,11 @@ python user_tools/00_dub_youtube.py --url "<YouTube URL or video ID>"
 
 Codex CLI は ChatGPT account sign-in を使います。paid translation API、API key、local LLM、AivisSpeech の起動は不要です。
 
+通常翻訳モデルは GPT-6 Luna (`gpt-6-luna`) です。引数なしの対話式起動でモデル選択を空入力した場合と、
+`--url` を使う場合、`run()` API からモデルを省略する場合は同じ明示既定を使用します。
+GPT-6.1 Terra (`gpt-6.1-terra`)、GPT-6.2 Sol (`gpt-6.2-sol`)、GPT-6.3 Astra
+(`gpt-6.3-astra`) は任意に選択できます。上位モデルへ自動切替しません。
+
 引数なしの対話式起動では、音声メニューを表示する直前に、すでに起動している
 AivisSpeech Engine から取得できたインストール済みの話者・スタイルだけを3番以降に表示します。
 Engine の起動やモデルのインストールは行わず、取得できない場合は従来の Edge TTS 2択で続行します。
@@ -27,8 +32,12 @@ Engine の起動やモデルのインストールは行わず、取得できな�
 `config/codex_models.json` から読み込まれ、モデルの追加や並べ替えはこのファイルだけで変更できます。
 
 モデル ID を直接指定する場合は `--translation-model <MODEL_ID>` を使います。レジストリにない
-新しい ID もそのまま Codex CLI に渡されます。`--url` を指定して `--translation-model` を省略した
-場合は対話メニューを表示せず、従来どおり Codex CLI のデフォルトモデルを使用します。
+新しい ID もそのまま Codex CLI に渡されます。Codex CLI がモデルを利用できない場合は、モデル ID と
+アクセス確認の案内を診断します。
+
+YouTube source 取得には yt-dlp 2025.11.12 以降、`yt-dlp[default]` の EJS component と Deno
+2.3.0 以降が必要です。実行前に Deno の実行可能性・バージョンを確認します。YouTube から取得する素材は
+利用者が所有するか処理許諾を得たものに限り、アクセス制限を回避しません。
 
 ## Hard gates
 

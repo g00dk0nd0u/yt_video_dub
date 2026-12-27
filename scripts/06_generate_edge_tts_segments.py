@@ -237,7 +237,7 @@ def generate_job(*, job_id: str, output_dir: str | Path, voice: str = DEFAULT_VO
         "fit_fitted_count": sum(item.get("fit_status") == "fitted" for item in fitted_items),
         "fit_ng_count": sum(item.get("fit_status") == "ng" for item in fitted_items),
     }
-    manifest = {"job_id": job_id, "tts_provider": "edge", "voice": voice,
+    manifest = {"schema_version": 1, "job_id": job_id, "tts_provider": "edge", "voice": voice,
                 "provider_settings": {"max_rate_percent": MAX_RATE_PERCENT,
                                       "silence_policy_version": SILENCE_POLICY_VERSION,
                                       "silence_threshold_dbfs": SILENCE_THRESHOLD_DBFS,

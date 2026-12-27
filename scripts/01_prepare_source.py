@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import shutil
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -13,6 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from yt_dlp import YoutubeDL
+from yt_dlp.version import __version__ as YT_DLP_VERSION
 from path_layout import build_job_paths
 
 
@@ -83,9 +85,44 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
 
-def _extract_youtube_metadata(youtube_url: str) -> dict:
+def _version_tuple(value: str) -> tuple[int, ...] | None:
+    match = re.search(r"\d+(?:\.\d+){1,2}", value)
+    return tuple(map(int, match.group().split("."))) if match else None
+
+
+def _require_youtube_runtime() -> str:
+    yt_dlp_version = _version_tuple(YT_DLP_VERSION)
+    if yt_dlp_version is None or yt_dlp_version < (2025, 11, 12):
+        raise SourceAcquisitionError(
+            "preflight",
+            f"yt-dlp {YT_DLP_VERSION} is too old; install yt-dlp[default] 2025.11.12 or later.",
+        )
+    deno = shutil.which("deno")
+    if deno is None:
+        raise SourceAcquisitionError(
+            "preflight",
+            "Deno JavaScript runtime was not found. Install Deno 2.0.0 or later and ensure "
+            "the 'deno' executable is on PATH before preparing a YouTube source.",
+        )
     try:
-        with YoutubeDL({"quiet": True, "no_warnings": True}) as ydl:
+        result = subprocess.run([deno, "--version"], check=True, capture_output=True, text=True)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise SourceAcquisitionError(
+            "preflight", "Deno could not be executed. Check the installation and PATH."
+        ) from exc
+    deno_version = _version_tuple(result.stdout)
+    if deno_version is None or deno_version < (2, 3, 0):
+        raise SourceAcquisitionError(
+            "preflight", "Deno 2.3.0 or later is required by the installed yt-dlp runtime."
+        )
+    return deno
+
+
+def _extract_youtube_metadata(youtube_url: str) -> dict:
+    deno = _require_youtube_runtime()
+    try:
+        with YoutubeDL({"quiet": True, "no_warnings": True,
+                        "js_runtimes": {"deno": {"path": deno}}}) as ydl:
             info = ydl.extract_info(youtube_url, download=False)
     except Exception as exc:
         raise SourceAcquisitionError("metadata", exc) from exc
