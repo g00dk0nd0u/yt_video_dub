@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import subprocess
 import sys
+import wave
 from pathlib import Path
 
 import pytest
@@ -56,9 +58,52 @@ def test_successful_normal_dub_opens_job_dir(tmp_path, monkeypatch):
     runner = _load_tool("00_dub_youtube.py", "finder_default_runner")
     opened = []
     monkeypatch.setattr(runner, "open_job_folder_in_finder", opened.append)
+    job_dir = tmp_path / "abc123"
+    segment = {"segment_id": "u1", "start": 0.0, "end": 1.0, "text": "translated"}
+    tts_path = job_dir / ".cache/work/06_tts/segment_000001.wav"
+    tts_path.parent.mkdir(parents=True)
+    with wave.open(str(tts_path), "wb") as wav:
+        wav.setnchannels(1); wav.setsampwidth(2); wav.setframerate(16000)
+        wav.writeframes(b"\0\0" * 8000)
+    translated = job_dir / ".cache/work/05_segments/translated_segments.json"
+    translated.parent.mkdir(parents=True)
+    translated.write_text(json.dumps({"segments": [segment]}))
+    manifest = {"schema_version": 1, "job_id": "abc123", "tts_provider": "edge",
+                "total_segments": 1, "run_metrics": {
+                    "selected_units": 1, "generated_units": 1, "reused_units": 0,
+                    "skipped_empty_units": 0, "failed_units": 0, "fit_ok_count": 1,
+                    "fit_fitted_count": 0, "fit_ng_count": 0},
+                "items": [{"index": 1, **segment, "status": "generated", "fit_status": "ok",
+                           "wav_path": ".cache/work/06_tts/segment_000001.wav",
+                           "final_tts_duration": 0.5}]}
+    manifest_path = job_dir / ".cache/work/06_tts/tts_manifest.json"
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    manifest_path.write_text(json.dumps(manifest))
+
+    def audio():
+        path = job_dir / ".cache/work/07_audio/dub_audio.wav"
+        path.parent.mkdir(parents=True)
+        with wave.open(str(path), "wb") as wav:
+            wav.setnchannels(1); wav.setsampwidth(2); wav.setframerate(16000)
+            wav.writeframes(b"\0\0" * 16000)
+        manifest = {
+            "schema_version": 1, "job_id": "abc123", "total_items": 1,
+            "processed_items": 1, "warnings_count": 0,
+            "wav_params": {"nchannels": 1, "sampwidth": 2, "framerate": 16000},
+            "output_wav": ".cache/work/07_audio/dub_audio.wav",
+            "items": [{"index": 1, "segment_id": "u1", "status": "generated",
+                       "target_start": 0.0, "target_end": 1.0, "actual_start": 0.0,
+                       "actual_end": 0.5, "timing_status": "ok", "clipped": False,
+                       "warning": None}],
+        }
+        manifest_path = job_dir / ".cache/work/07_audio/dub_audio_manifest.json"
+        manifest_path.write_text(json.dumps(manifest))
+
     stages = {name: (lambda: None) for name in (
-        "Prepare", "Translation", "Build", "Preflight", "TTS", "Audio", "Mux"
+        "Prepare", "Translation", "Build", "Preflight", "Mux"
     )}
+    stages["TTS"] = lambda: None
+    stages["Audio"] = audio
 
     result = runner.run("https://youtu.be/abc123", output_dir=str(tmp_path), stages=stages)
 
