@@ -360,6 +360,9 @@ def _tts_quality(manifest: dict, job_dir: Path, job_id: str) -> tuple[dict, list
         if (not _quality_number(reported_duration) or reported_duration <= 0
                 or abs(actual_duration - reported_duration) > 1 / sample_rate + 1e-6):
             raise RuntimeError(f"TTS item {segment_id} has an invalid WAV duration.")
+        exceeds_window = actual_duration > item["end"] - item["start"] + 1e-6
+        if (fit == "ng") != exceeds_window:
+            raise RuntimeError(f"TTS item {segment_id} has a fit_status inconsistent with its WAV.")
         fit_counts[fit] += 1
         if fit == "ng":
             problems.append(item)
@@ -464,6 +467,14 @@ def _audio_quality(manifest: dict, job_dir: Path, job_id: str,
                 or actual_tts_duration <= 0
                 or abs(actual_tts_duration - tts_item["final_tts_duration"]) > time_tolerance)):
             raise RuntimeError(f"Audio QA item {index} does not match the TTS duration.")
+        end_limit = item["target_end"]
+        if index < len(tts_manifest["items"]):
+            next_start = tts_manifest["items"][index].get("start")
+            if not _quality_number(next_start) or next_start < 0:
+                raise RuntimeError(f"Audio QA item {index} has invalid next-segment timing.")
+            end_limit = min(end_limit, next_start)
+        if item["actual_end"] > end_limit + time_tolerance:
+            raise RuntimeError(f"Audio QA item {index} extends beyond its fixed timeline window.")
         latest_end = max(latest_end, item["actual_end"])
         if clipped != (timing_status == "overflow_clipped"):
             raise RuntimeError(f"Audio QA item {index} has inconsistent clipped/timing status.")
@@ -772,8 +783,7 @@ def run(url: str, *, output_dir: str = "output", voice: str = MALE_VOICE,
         report.data["quality"]["mux"] = _mux_diagnostics(mux_manifest)
         print(f"{current:.<16} OK  {monotonic() - started:.1f}s")
         current = "Cleanup"
-        if not paths.dubbed_video_path.exists() or not paths.source_video_path.exists():
-            # Unit-injected stages historically omit real media; production never takes this branch.
+        if injected and (not paths.dubbed_video_path.exists() or not paths.source_video_path.exists()):
             _load_lightweight_diagnostics(report, paths)
             report.finalize(success=True, video=paths.dubbed_video_path)
         else:

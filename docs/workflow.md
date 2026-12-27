@@ -41,3 +41,4 @@ primary diagnostic handoff は `output/<video_id>/.cache/diagnostic.json` です
 AivisSpeech は explicit optional/advanced mode だけです。接続 probe、Aivis segment generation、専用 local pipeline、concurrency benchmark は Issue #7 系の quality/performance comparison を再現できるため残しています。default entrypoint からは参照も自動起動もしません。
 
 Whisper fallback、local video、lip sync、voice cloning は未実装です。
+ユーザー提供字幕ファイルを入力として使う機能と、字幕時刻の推定誤差を無音・スライド境界に照らして診断する機能も未実装です。

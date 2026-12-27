@@ -19,6 +19,9 @@ class CodexTranslationError(RuntimeError):
     """An actionable automatic-translation failure."""
 
 
+CODEX_TIMEOUT_SECONDS = 600
+
+
 def _task_text() -> str:
     return (
         "Read translation_mode.md and context.json. Use context.json only as read-only "
@@ -95,14 +98,31 @@ def _codex_command(executable: str, workspace: Path, task: str, model: str | Non
     return command
 
 
-def _failure_message(action: str, model: str | None) -> str:
+def _failure_message(action: str, model: str | None, returncode: int) -> str:
+    message = f"Codex CLI {action} exited with code {returncode}."
     if model is not None:
-        return (f"Codex CLI {action} failed for model '{model}'. Verify that your Codex account "
-                "can access this model, or explicitly select an available model.")
+        return (message + f" Verify that your Codex account can access model '{model}', "
+                "or explicitly select an available model.")
     if action == "translation":
-        return ("Codex CLI exited unsuccessfully. Run Codex CLI once and sign in "
-                "with your ChatGPT account.")
-    return "Codex CLI repair exited unsuccessfully; authentication or usage limit may be the cause."
+        return message + " Verify that Codex CLI is signed in and available."
+    return message + " Verify Codex CLI authentication and usage limits."
+
+
+def _run_codex(command: list[str], workspace: Path, action: str, model: str | None,
+               runner: Callable[..., subprocess.CompletedProcess]) -> subprocess.CompletedProcess:
+    try:
+        result = runner(command, cwd=workspace, capture_output=True, text=True,
+                        timeout=CODEX_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired as exc:
+        raise CodexTranslationError(
+            f"Codex CLI {action} timed out after {CODEX_TIMEOUT_SECONDS} seconds; "
+            "no automatic retry was attempted."
+        ) from exc
+    except OSError as exc:
+        raise CodexTranslationError(f"Codex CLI {action} could not be started.") from exc
+    if result.returncode != 0:
+        raise CodexTranslationError(_failure_message(action, model, result.returncode))
+    return result
 
 
 def translate_job(
@@ -171,12 +191,10 @@ def translate_job(
             (workspace / "context.json").write_text(
                 json.dumps(context, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
             )
-            result = runner(
+            _run_codex(
                 _codex_command(executable, workspace, _task_text(), model),
-                cwd=workspace, capture_output=True, text=True,
+                workspace, "translation", model, runner,
             )
-            if result.returncode != 0:
-                raise CodexTranslationError(_failure_message("translation", model))
             try:
                 source_path = input_dir / name
                 translated_path = isolated_output / name
@@ -268,10 +286,8 @@ def repair_translations(
                   "Aim to reduce spoken duration with concise natural Japanese; remove only redundant wording, "
                   "such as よね only when redundant in context, without deleting meaning-critical words. "
                   "Output the same filename.")
-        result = runner(_codex_command(executable, workspace, task, model), cwd=workspace,
-                        capture_output=True, text=True)
-        if result.returncode != 0:
-            raise CodexTranslationError(_failure_message("repair", model))
+        _run_codex(_codex_command(executable, workspace, task, model),
+                   workspace, "repair", model, runner)
         try:
             repaired = load_jsonl(workspace / "output" / repair_file.name)
             validated = validate_chunk_pair(selected, repaired, repair_file, repair_file,

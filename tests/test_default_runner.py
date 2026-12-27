@@ -168,6 +168,9 @@ def _install_default_workflow_fakes(module, monkeypatch, tmp_path, calls, task):
     monkeypatch.setattr(providers, "translation_provider", translation_provider)
     monkeypatch.setattr(codex_cli, "repair_translations", lambda **_kwargs: [
         {"segment_id": "u1", "text_before": "before", "text_after": "after"}])
+    monkeypatch.setattr(module, "_compact_success",
+                        lambda paths, report: report.finalize(
+                            success=True, video=paths.dubbed_video_path))
 
     def prepare(_args):
         calls.append("Prepare")
@@ -212,6 +215,21 @@ def test_default_workflow_starts_compatibility_before_translation(tmp_path, monk
     assert calls.index("Audio") < calls.index("Compat finish")
     mux_call = next(item for item in calls if isinstance(item, tuple) and item[0] == "Mux")
     assert mux_call[1]["compatibility_background_used"] is True
+
+
+def test_default_workflow_does_not_skip_cleanup_for_missing_media(tmp_path, monkeypatch):
+    module = _module()
+    calls = []
+    task = types.SimpleNamespace(finish=lambda: {}, cancel=lambda: None)
+    _install_default_workflow_fakes(module, monkeypatch, tmp_path, calls, task)
+    def cleanup(paths, _report):
+        assert not paths.dubbed_video_path.exists()
+        assert not paths.source_video_path.exists()
+        raise RuntimeError("production media validation ran")
+    monkeypatch.setattr(module, "_compact_success", cleanup)
+
+    with pytest.raises(RuntimeError, match="Cleanup failed: production media validation ran"):
+        module.run("https://youtu.be/abc123", output_dir=str(tmp_path))
 
 
 def test_aivis_selection_routes_style_id_and_records_serial_configuration(tmp_path, monkeypatch):
@@ -432,7 +450,8 @@ def test_pipeline_propagates_model_to_translation_repair_and_diagnostic(tmp_path
     original_load = module._load
     tts_runs = iter([
         {"run_metrics": {"failed_units": 0, "fit_ng_count": 1},
-         "items": [{"segment_id": "u1", "fit_status": "ng"}]},
+         "items": [{"segment_id": "u1", "fit_status": "ng",
+                    "final_tts_duration": 1.5}]},
         {"run_metrics": {"failed_units": 0, "fit_ng_count": 0}, "items": []},
     ])
 
@@ -764,7 +783,8 @@ def test_ng_fails_before_audio_and_finalizes_diagnostic(tmp_path):
     stages = {name: (lambda name=name: calls.append(name)) for name in
               ("Prepare", "Translation", "Build", "Preflight", "Audio", "Mux")}
     stages["TTS"] = lambda: {"run_metrics": {"failed_units": 0, "fit_ng_count": 1},
-                              "items": [{"segment_id": "s1", "fit_status": "ng"}]}
+                              "items": [{"segment_id": "s1", "fit_status": "ng",
+                                         "final_tts_duration": 1.5}]}
     with pytest.raises(RuntimeError, match="no repair stage"):
         module.run("https://youtu.be/abc123", output_dir=str(tmp_path), stages=stages)
     assert "Audio" not in calls and "Mux" not in calls
@@ -813,7 +833,8 @@ def test_remaining_ng_after_five_rounds_never_muxes(tmp_path):
     module = _module()
     calls = []
     ng = {"run_metrics": {"failed_units": 0, "fit_ng_count": 1},
-          "items": [{"segment_id": "x", "fit_status": "ng"}]}
+          "items": [{"segment_id": "x", "fit_status": "ng",
+                     "final_tts_duration": 1.5}]}
     stages = {name: (lambda name=name: calls.append(name)) for name in
               ("Prepare", "Translation", "Build", "Preflight", "Audio", "Mux")}
     stages.update(TTS=lambda: ng, Repair=lambda: calls.append("Repair") or [])
@@ -836,7 +857,8 @@ def test_repair_can_succeed_in_rounds_three_through_five(tmp_path, success_round
         tts_call += 1
         return {"run_metrics": {"failed_units": 0,
                                  "fit_ng_count": int(fit_status == "ng")},
-                "items": [{"segment_id": "x", "start": 0, "end": 3,
+                "items": [{"segment_id": "x", "start": 0,
+                           "end": 2.0 - .1 * success_round,
                            "fit_status": fit_status,
                            "final_tts_duration": duration}]}
 

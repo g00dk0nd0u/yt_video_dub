@@ -101,7 +101,7 @@ def _require_youtube_runtime() -> str:
     if deno is None:
         raise SourceAcquisitionError(
             "preflight",
-            "Deno JavaScript runtime was not found. Install Deno 2.0.0 or later and ensure "
+            "Deno JavaScript runtime was not found. Install Deno 2.3.0 or later and ensure "
             "the 'deno' executable is on PATH before preparing a YouTube source.",
         )
     try:

@@ -1,4 +1,5 @@
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -80,6 +81,45 @@ def test_codex_validation_and_isolation(tmp_path, monkeypatch, mode):
             codex_cli.translate_job(input_dir=input_dir, output_dir=output_dir,
                                     manifest_path=manifest, rules_path=rules, runner=runner)
         assert not (output_dir / "chunk_0001.txt").exists()
+
+
+def test_codex_translation_timeout_is_bounded_and_sanitized(tmp_path, monkeypatch):
+    from providers.translation import codex_cli
+
+    input_dir, output_dir, manifest, rules, _ = _translation_job(tmp_path)
+    monkeypatch.setattr(codex_cli.shutil, "which", lambda _: "/usr/bin/codex")
+    observed = {}
+
+    def runner(command, **kwargs):
+        observed.update(kwargs)
+        raise subprocess.TimeoutExpired(
+            command, kwargs["timeout"], output="private source", stderr="secret token")
+
+    with pytest.raises(codex_cli.CodexTranslationError) as error:
+        codex_cli.translate_job(input_dir=input_dir, output_dir=output_dir,
+                                manifest_path=manifest, rules_path=rules, runner=runner)
+    assert observed["timeout"] == codex_cli.CODEX_TIMEOUT_SECONDS
+    assert "timed out" in str(error.value)
+    assert "private source" not in str(error.value)
+    assert "secret token" not in str(error.value)
+    assert "no automatic retry" in str(error.value)
+
+
+def test_codex_nonzero_exit_diagnostic_includes_only_exit_code(tmp_path, monkeypatch):
+    from providers.translation import codex_cli
+
+    input_dir, output_dir, manifest, rules, _ = _translation_job(tmp_path)
+    monkeypatch.setattr(codex_cli.shutil, "which", lambda _: "/usr/bin/codex")
+
+    def runner(command, **kwargs):
+        return type("Result", (), {"returncode": 17, "stdout": "private source",
+                                   "stderr": "secret token"})()
+
+    with pytest.raises(codex_cli.CodexTranslationError, match="exited with code 17") as error:
+        codex_cli.translate_job(input_dir=input_dir, output_dir=output_dir,
+                                manifest_path=manifest, rules_path=rules, runner=runner)
+    assert "private source" not in str(error.value)
+    assert "secret token" not in str(error.value)
 
 
 def test_codex_cannot_rewrite_validation_source(tmp_path, monkeypatch):

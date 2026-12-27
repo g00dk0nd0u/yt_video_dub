@@ -39,6 +39,10 @@ YouTube source 取得には yt-dlp 2025.11.12 以降、`yt-dlp[default]` の EJS
 2.3.0 以降が必要です。実行前に Deno の実行可能性・バージョンを確認します。YouTube から取得する素材は
 利用者が所有するか処理許諾を得たものに限り、アクセス制限を回避しません。
 
+Codex の翻訳・修復呼び出しは各10分で timeout し、自動再試行しません。失敗診断には終了コードまたは
+timeout 情報だけを記録し、Codex の標準出力・標準エラーや原文は含めません。Edge TTS は成功した
+segment WAV を個別に atomic publish/checkpoint し、入力・voice・設定と WAV 内容が一致する場合だけ resume で再利用します。
+
 ## Hard gates
 
 - video を slow/retime/trim/segment-concat しない。source timeline と duration を維持し、cumulative drift を発生させない。

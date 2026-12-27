@@ -160,7 +160,8 @@ def test_nonretryable_errors_do_not_create_retry_storm(tmp_path, monkeypatch, st
 def test_youtube_runtime_preflight_requires_supported_deno(monkeypatch):
     module = _module()
     monkeypatch.setattr(module.shutil, "which", lambda _name: None)
-    with pytest.raises(module.SourceAcquisitionError, match="Deno JavaScript runtime was not found"):
+    with pytest.raises(module.SourceAcquisitionError,
+                       match="Deno JavaScript runtime was not found.*Deno 2\\.3\\.0 or later"):
         module._require_youtube_runtime()
 
 

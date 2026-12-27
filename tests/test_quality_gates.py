@@ -75,6 +75,52 @@ def test_valid_tts_and_audio_manifests_pass(tmp_path):
     }
 
 
+def test_tts_actual_overrun_becomes_repair_problem_and_rejects_false_fit(tmp_path):
+    module = _runner()
+    job_dir, tts, audio = _quality_fixtures(tmp_path)
+    tts_wav = job_dir / tts["items"][0]["wav_path"]
+    _write_wav(tts_wav, 1.5)
+    tts["items"][0]["final_tts_duration"] = 1.5
+    tts["items"][0]["fit_status"] = "ng"
+    tts["run_metrics"]["fit_ok_count"] = 0
+    tts["run_metrics"]["fit_ng_count"] = 1
+    metrics, problems = module._tts_quality(tts, job_dir, "job")
+    assert metrics["fit_ng_count"] == 1
+    assert [item["segment_id"] for item in problems] == ["u1"]
+
+    _write_wav(job_dir / audio["output_wav"], 1.5)
+    audio["items"][0]["actual_end"] = 1.5
+    audio["items"][0]["actual_tts_duration"] = 1.5
+    with pytest.raises(RuntimeError, match="fixed timeline window"):
+        module._audio_quality(audio, job_dir, "job", tts)
+
+    tts["items"][0]["fit_status"] = "ok"
+    tts["run_metrics"]["fit_ok_count"] = 1
+    tts["run_metrics"]["fit_ng_count"] = 0
+    with pytest.raises(RuntimeError, match="fit_status inconsistent"):
+        module._tts_quality(tts, job_dir, "job")
+
+
+def test_audio_cannot_overlap_next_target_start(tmp_path):
+    module = _runner()
+    job_dir, tts, audio = _quality_fixtures(tmp_path)
+    first = tts["items"][0]
+    first.update(end=2.0, final_tts_duration=.8)
+    second = dict(first, index=2, segment_id="u2", start=.75, end=2.0,
+                  final_tts_duration=.5)
+    tts["items"].append(second)
+    audio_first = audio["items"][0]
+    audio_first.update(target_end=2.0, actual_end=.8, actual_tts_duration=.8)
+    audio_second = dict(audio_first, index=2, segment_id="u2", target_start=.75,
+                        target_end=2.0, actual_start=.75, actual_end=1.25,
+                        actual_tts_duration=.5)
+    audio["items"].append(audio_second)
+    audio["total_items"] = audio["processed_items"] = 2
+    _write_wav(job_dir / audio["output_wav"], 2.0)
+    with pytest.raises(RuntimeError, match="fixed timeline window"):
+        module._audio_quality(audio, job_dir, "job", tts)
+
+
 @pytest.mark.parametrize("mutation", [
     "missing_schema", "missing_metrics", "missing_items", "mismatched_id", "wrong_count",
     "missing_wav", "wrong_duration", "truncated_wav", "aggregate",
