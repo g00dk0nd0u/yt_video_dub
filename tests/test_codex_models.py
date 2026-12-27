@@ -19,6 +19,12 @@ def test_default_registry_is_structurally_valid():
     assert all(isinstance(model["label"], str) and model["label"].strip() for model in models)
     assert len({model["id"] for model in models}) == len(models)
     assert len({model["label"] for model in models}) == len(models)
+    assert models == [
+        {"id": "gpt-6-luna", "label": "GPT-6 Luna"},
+        {"id": "gpt-6.1-terra", "label": "GPT-6.1 Terra"},
+        {"id": "gpt-6.2-sol", "label": "GPT-6.2 Sol"},
+        {"id": "gpt-6.3-astra", "label": "GPT-6.3 Astra"},
+    ]
 
 
 def test_registry_order_and_synthetic_entry_require_no_code_change(tmp_path):

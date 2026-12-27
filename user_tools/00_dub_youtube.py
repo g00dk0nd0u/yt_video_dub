@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import wave
 from contextlib import contextmanager
 from pathlib import Path
 from time import monotonic
@@ -24,7 +25,7 @@ SCRIPT_DIR = REPO_ROOT / "scripts"
 sys.path.insert(0, str(SCRIPT_DIR))
 
 from finder import open_job_folder_in_finder
-from codex_models import load_codex_models
+from codex_models import DEFAULT_CODEX_MODEL_ID, load_codex_models
 from path_layout import validate_job_id
 
 MALE_VOICE = "ja-JP-KeitaNeural"
@@ -182,6 +183,8 @@ def _select_translation_model() -> str:
     print("\n".join(f"{index}. {model['label']}" for index, model in enumerate(models, 1)))
     while True:
         selection = input("\n> ").strip()
+        if selection == "":
+            return DEFAULT_CODEX_MODEL_ID
         if selection.isdigit() and 1 <= int(selection) <= len(models):
             return models[int(selection) - 1]["id"]
         print(f"1 から {len(models)} の番号を入力してください。")
@@ -230,22 +233,257 @@ def _json(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def _tts_quality(manifest: dict) -> tuple[dict, list[dict]]:
-    metrics = manifest.get("run_metrics", {})
-    failed, ng = int(metrics.get("failed_units", 0)), int(metrics.get("fit_ng_count", 0))
-    if failed:
-        raise RuntimeError(f"TTS failed_units={failed}")
-    problems = [item for item in manifest.get("items", []) if item.get("fit_status") == "ng"]
-    if ng != len(problems):
-        raise RuntimeError("TTS fit metrics are inconsistent")
+def _quality_number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _quality_count(value: object, field: str) -> int:
+    if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+        raise RuntimeError(f"Invalid quality manifest count: {field}")
+    return value
+
+
+def _job_artifact(job_dir: Path, relative_path: object, label: str) -> Path:
+    if not isinstance(relative_path, str) or not relative_path.strip():
+        raise RuntimeError(f"Missing {label} path in quality manifest.")
+    root = job_dir.resolve()
+    path = (job_dir / relative_path).resolve()
+    if not path.is_relative_to(root):
+        raise RuntimeError(f"Unsafe {label} path in quality manifest.")
+    return path
+
+
+def _wav_duration(path: Path, label: str) -> tuple[float, int]:
+    if not path.is_file():
+        raise RuntimeError(f"Missing {label} WAV file: {path}")
+    try:
+        with wave.open(str(path), "rb") as wav:
+            frames, rate = wav.getnframes(), wav.getframerate()
+            channels, width = wav.getnchannels(), wav.getsampwidth()
+            if frames <= 0 or rate <= 0 or channels <= 0 or width <= 0:
+                raise RuntimeError(f"Invalid {label} WAV duration: {path}")
+            frame_size = channels * width
+            read_frames = 0
+            while read_frames < frames:
+                data = wav.readframes(min(8192, frames - read_frames))
+                if not data or len(data) % frame_size:
+                    raise RuntimeError(f"Truncated {label} WAV data: {path}")
+                read_frames += len(data) // frame_size
+            if read_frames != frames:
+                raise RuntimeError(f"Truncated {label} WAV data: {path}")
+    except RuntimeError:
+        raise
+    except (OSError, EOFError, wave.Error) as exc:
+        raise RuntimeError(f"Invalid {label} WAV file: {path}") from exc
+    return frames / rate, rate
+
+
+def _expected_segments(job_dir: Path) -> list[dict]:
+    path = job_dir / ".cache/work/05_segments/translated_segments.json"
+    try:
+        payload = _json(path)
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise RuntimeError("Missing or invalid translated segment manifest source.") from exc
+    segments = payload.get("segments") if isinstance(payload, dict) else None
+    if not isinstance(segments, list) or not segments:
+        raise RuntimeError("Translated segments must be a non-empty list.")
+    return segments
+
+
+def _tts_quality(manifest: dict, job_dir: Path, job_id: str) -> tuple[dict, list[dict]]:
+    if not isinstance(manifest, dict) or manifest.get("job_id") != job_id:
+        raise RuntimeError("TTS manifest is missing or has a mismatched job_id.")
+    if manifest.get("schema_version") != 1:
+        raise RuntimeError("TTS manifest has an unsupported schema_version.")
+    if not isinstance(manifest.get("tts_provider"), str) or manifest["tts_provider"] not in {"edge", "aivis"}:
+        raise RuntimeError("TTS manifest has an invalid provider.")
+    items = manifest.get("items")
+    metrics = manifest.get("run_metrics")
+    if not isinstance(items, list) or not isinstance(metrics, dict):
+        raise RuntimeError("TTS manifest is missing items or run_metrics.")
+    expected = _expected_segments(job_dir)
+    total = _quality_count(manifest.get("total_segments"), "total_segments")
+    if total != len(expected) or len(items) != total:
+        raise RuntimeError("TTS manifest segment count does not match translated segments.")
+    metric_fields = (
+        "selected_units", "generated_units", "reused_units", "skipped_empty_units",
+        "failed_units", "fit_ok_count", "fit_fitted_count", "fit_ng_count",
+    )
+    for field in metric_fields:
+        _quality_count(metrics.get(field), field)
+    if metrics["selected_units"] != total:
+        raise RuntimeError("TTS selected_units does not match total_segments.")
+
+    status_counts = {"generated": 0, "reused": 0, "skipped_empty": 0, "failed": 0}
+    fit_counts = {"ok": 0, "fitted": 0, "ng": 0}
+    seen: set[str] = set()
+    problems = []
+    for index, (item, segment) in enumerate(zip(items, expected), start=1):
+        if not isinstance(item, dict):
+            raise RuntimeError(f"TTS item {index} must be an object.")
+        segment_id = item.get("segment_id")
+        if (not isinstance(segment_id, str) or not segment_id or segment_id in seen
+                or segment_id != segment.get("segment_id")):
+            raise RuntimeError(f"TTS item {index} has a missing, duplicate, or mismatched segment_id.")
+        seen.add(segment_id)
+        if (_quality_count(item.get("index"), "item.index") != index
+                or item.get("text") != segment.get("text")):
+            raise RuntimeError(f"TTS item {segment_id} has mismatched order or text.")
+        for field in ("start", "end"):
+            value = item.get(field)
+            if not _quality_number(value) or value != segment.get(field):
+                raise RuntimeError(f"TTS item {segment_id} has invalid or mismatched {field}.")
+        if item["start"] < 0 or item["end"] <= item["start"]:
+            raise RuntimeError(f"TTS item {segment_id} has invalid timing.")
+        status = item.get("status")
+        if not isinstance(status, str) or status not in status_counts:
+            raise RuntimeError(f"TTS item {segment_id} has an invalid status.")
+        status_counts[status] += 1
+        fit = item.get("fit_status")
+        if status == "failed":
+            if fit is not None:
+                raise RuntimeError(f"Failed TTS item {segment_id} has invalid fit_status.")
+            continue
+        if not isinstance(fit, str) or fit not in fit_counts:
+            raise RuntimeError(f"TTS item {segment_id} has an invalid fit_status.")
+        if status == "skipped_empty":
+            if isinstance(item.get("text"), str) and item["text"].strip():
+                raise RuntimeError(f"Non-empty TTS item {segment_id} was skipped.")
+            if item.get("wav_path") is not None:
+                raise RuntimeError(f"Skipped TTS item {segment_id} must not have a WAV.")
+            continue
+        if not isinstance(item.get("text"), str) or not item["text"].strip():
+            raise RuntimeError(f"TTS item {segment_id} has empty text.")
+        wav_path = _job_artifact(job_dir, item.get("wav_path"), "TTS")
+        actual_duration, sample_rate = _wav_duration(wav_path, "TTS")
+        reported_duration = item.get("final_tts_duration")
+        if (not _quality_number(reported_duration) or reported_duration <= 0
+                or abs(actual_duration - reported_duration) > 1 / sample_rate + 1e-6):
+            raise RuntimeError(f"TTS item {segment_id} has an invalid WAV duration.")
+        exceeds_window = actual_duration > item["end"] - item["start"] + 1e-6
+        if (fit == "ng") != exceeds_window:
+            raise RuntimeError(f"TTS item {segment_id} has a fit_status inconsistent with its WAV.")
+        fit_counts[fit] += 1
+        if fit == "ng":
+            problems.append(item)
+
+    for field, expected_count in (
+        ("generated_units", status_counts["generated"]),
+        ("reused_units", status_counts["reused"]),
+        ("skipped_empty_units", status_counts["skipped_empty"]),
+        ("failed_units", status_counts["failed"]),
+        ("fit_ok_count", fit_counts["ok"]),
+        ("fit_fitted_count", fit_counts["fitted"]),
+        ("fit_ng_count", fit_counts["ng"]),
+    ):
+        if metrics[field] != expected_count:
+            raise RuntimeError(f"TTS {field} does not match manifest items.")
+    if metrics["failed_units"]:
+        raise RuntimeError(f"TTS failed_units={metrics['failed_units']}")
     return metrics, problems
 
 
-def _audio_quality(manifest: dict) -> dict:
-    items = manifest.get("items", [])
-    qa = {"warnings_count": int(manifest.get("warnings_count", 0)),
-          "clipped_count": sum(bool(x.get("clipped")) for x in items),
-          "overflow_count": sum(x.get("timing_status") == "overflow_clipped" for x in items)}
+def _audio_quality(manifest: dict, job_dir: Path, job_id: str,
+                   tts_manifest: dict) -> dict:
+    if not isinstance(manifest, dict) or manifest.get("job_id") != job_id:
+        raise RuntimeError("Audio QA manifest is missing or has a mismatched job_id.")
+    if manifest.get("schema_version") != 1:
+        raise RuntimeError("Audio QA manifest has an unsupported schema_version.")
+    items = manifest.get("items")
+    if not isinstance(items, list) or not isinstance(tts_manifest.get("items"), list):
+        raise RuntimeError("Audio QA manifest is missing items.")
+    total = _quality_count(manifest.get("total_items"), "total_items")
+    processed = _quality_count(manifest.get("processed_items"), "processed_items")
+    warnings = _quality_count(manifest.get("warnings_count"), "warnings_count")
+    if total != len(items) or processed != total or total != len(tts_manifest["items"]):
+        raise RuntimeError("Audio QA item counts do not match the TTS manifest.")
+    wav_path = _job_artifact(job_dir, manifest.get("output_wav"), "Audio QA")
+    audio_duration, sample_rate = _wav_duration(wav_path, "Audio QA")
+    wav_params = manifest.get("wav_params")
+    if not isinstance(wav_params, dict):
+        raise RuntimeError("Audio QA manifest is missing wav_params.")
+    for field in ("nchannels", "sampwidth", "framerate"):
+        _quality_count(wav_params.get(field), f"wav_params.{field}")
+        if wav_params[field] == 0:
+            raise RuntimeError(f"Audio QA manifest has invalid wav_params.{field}.")
+    with wave.open(str(wav_path), "rb") as wav:
+        if (wav.getnchannels() != wav_params["nchannels"]
+                or wav.getsampwidth() != wav_params["sampwidth"]
+                or wav.getframerate() != wav_params["framerate"]
+                or wav.getframerate() != sample_rate):
+            raise RuntimeError("Audio QA WAV properties do not match the manifest.")
+    time_tolerance = 1 / sample_rate
+    clipped_count = overflow_count = warning_items = 0
+    latest_end = 0.0
+    for index, (item, tts_item) in enumerate(zip(items, tts_manifest["items"]), start=1):
+        if not isinstance(item, dict) or item.get("segment_id") != tts_item.get("segment_id"):
+            raise RuntimeError(f"Audio QA item {index} has a missing or mismatched segment_id.")
+        if (_quality_count(item.get("index"), "audio item.index") != index
+                or item.get("status") != tts_item.get("status")):
+            raise RuntimeError(f"Audio QA item {index} has a mismatched status.")
+        clipped = item.get("clipped")
+        if not isinstance(clipped, bool):
+            raise RuntimeError(f"Audio QA item {index} has an invalid clipped value.")
+        timing_status = item.get("timing_status")
+        if (not isinstance(timing_status, str)
+                or timing_status not in {"ok", "skipped_empty", "overflow_clipped"}):
+            raise RuntimeError(f"Audio QA item {index} has an invalid timing_status.")
+        if clipped:
+            clipped_count += 1
+        if timing_status == "overflow_clipped":
+            overflow_count += 1
+        warning = item.get("warning")
+        if clipped:
+            if (not isinstance(warning, dict) or warning.get("clipped") is not True
+                    or warning.get("timing_status") != timing_status
+                    or not _quality_number(warning.get("overflow_seconds"))
+                    or warning["overflow_seconds"] < 0):
+                raise RuntimeError(f"Audio QA item {index} has invalid warning details.")
+            warning_items += 1
+        elif warning is not None:
+            raise RuntimeError(f"Audio QA item {index} has unexpected warning details.")
+        for field in ("target_start", "target_end", "actual_start", "actual_end"):
+            value = item.get(field)
+            if not _quality_number(value) or value < 0:
+                raise RuntimeError(f"Audio QA item {index} has an invalid {field}.")
+        if item["target_end"] <= item["target_start"] or item["actual_end"] < item["actual_start"]:
+            raise RuntimeError(f"Audio QA item {index} has invalid timing.")
+        if item["target_start"] != tts_item.get("start") or item["target_end"] != tts_item.get("end"):
+            raise RuntimeError(f"Audio QA item {index} has mismatched target timing.")
+        if abs(item["actual_start"] - item["target_start"]) > time_tolerance:
+            raise RuntimeError(f"Audio QA item {index} is misplaced on the timeline.")
+        actual_tts_duration = item.get("actual_tts_duration")
+        if not _quality_number(actual_tts_duration) or actual_tts_duration < 0:
+            raise RuntimeError(f"Audio QA item {index} has an invalid actual_tts_duration.")
+        actual_duration = item["actual_end"] - item["actual_start"]
+        if abs(actual_duration - actual_tts_duration) > time_tolerance:
+            raise RuntimeError(f"Audio QA item {index} has inconsistent actual speech duration.")
+        if tts_item["status"] == "skipped_empty":
+            if (timing_status != "skipped_empty" or actual_tts_duration != 0
+                    or abs(item["actual_end"] - item["actual_start"]) > time_tolerance):
+                raise RuntimeError(f"Audio QA empty item {index} has invalid timing.")
+        elif (not clipped and (
+                not _quality_number(tts_item.get("final_tts_duration"))
+                or actual_tts_duration <= 0
+                or abs(actual_tts_duration - tts_item["final_tts_duration"]) > time_tolerance)):
+            raise RuntimeError(f"Audio QA item {index} does not match the TTS duration.")
+        end_limit = item["target_end"]
+        if index < len(tts_manifest["items"]):
+            next_start = tts_manifest["items"][index].get("start")
+            if not _quality_number(next_start) or next_start < 0:
+                raise RuntimeError(f"Audio QA item {index} has invalid next-segment timing.")
+            end_limit = min(end_limit, next_start)
+        if item["actual_end"] > end_limit + time_tolerance:
+            raise RuntimeError(f"Audio QA item {index} extends beyond its fixed timeline window.")
+        latest_end = max(latest_end, item["actual_end"])
+        if clipped != (timing_status == "overflow_clipped"):
+            raise RuntimeError(f"Audio QA item {index} has inconsistent clipped/timing status.")
+    if warnings != warning_items or warnings != clipped_count or overflow_count != clipped_count:
+        raise RuntimeError("Audio QA warning aggregates do not match manifest items.")
+    if audio_duration + 1 / sample_rate < latest_end:
+        raise RuntimeError("Audio QA output WAV is shorter than its item timeline.")
+    qa = {"warnings_count": warnings, "clipped_count": clipped_count,
+          "overflow_count": overflow_count}
     if any(qa.values()):
         raise RuntimeError("Audio QA rejected clipped or overflowing audio: " + str(qa))
     return qa
@@ -256,7 +494,9 @@ def _stage_result(name: str, result: object) -> dict | str:
     if not isinstance(result, dict):
         return ""
     if name == "Translation":
-        return {key: result[key] for key in ("provider", "chunk_count", "segment_count") if key in result}
+        return {key: result[key] for key in (
+            "provider", "chunk_count", "segment_count", "cache_hits", "cache_misses"
+        ) if key in result}
     if name == "TTS":
         metrics = result.get("run_metrics", {})
         return {"provider": result.get("tts_provider"), **{
@@ -375,13 +615,14 @@ def run(url: str, *, output_dir: str = "output", voice: str = MALE_VOICE,
         max_repair_rounds: int = 5, tts_workers: int = 4,
         tts_engine: str = "edge", speaker_id: int | None = None,
         voice_label: str | None = None,
-        translation_model: str | None = None,
+        translation_model: str | None = DEFAULT_CODEX_MODEL_ID,
         stages: dict | None = None) -> Path:
     from path_layout import build_job_paths
     from run_diagnostics import RunReport
 
     if tts_workers < 1:
         raise ValueError("tts_workers must be at least 1")
+    translation_model = translation_model or DEFAULT_CODEX_MODEL_ID
     url, job_id = _canonical_youtube_input(url)
     if not job_id:
         raise RuntimeError("Prepare failed: YouTube URLから動画IDを取得できませんでした。")
@@ -429,13 +670,17 @@ def run(url: str, *, output_dir: str = "output", voice: str = MALE_VOICE,
             "Translation": lambda: translation_provider("codex_cli")(
                 input_dir=paths.translation_input_dir, output_dir=paths.translation_output_dir,
                 manifest_path=paths.translation_manifest_path, rules_path=REPO_ROOT / "docs/translation_mode.md",
-                progress_callback=translation_progress, model=translation_model),
+                progress_callback=translation_progress, model=translation_model,
+                context_title=(_json(paths.job_json_path).get("title")
+                               if paths.job_json_path.exists() else None)),
             "Build": lambda: build.main(common), "Preflight": lambda: preflight.main(common),
             "TTS": generate_tts,
             "Repair": lambda: repair_translations(retry_path=paths.duration_retry_required_path,
                 input_dir=paths.translation_input_dir, output_dir=paths.translation_output_dir,
                 manifest_path=paths.translation_manifest_path, rules_path=REPO_ROOT / "docs/translation_mode.md",
-                model=translation_model),
+                model=translation_model,
+                context_title=(_json(paths.job_json_path).get("title")
+                               if paths.job_json_path.exists() else None)),
             "Audio": lambda: audio.main(common),
             "Mux": lambda: mux.mux_job(job_id=job_id, output_dir=output_dir, quiet=True,
                                          compatibility_result=compatibility_result),
@@ -456,10 +701,12 @@ def run(url: str, *, output_dir: str = "output", voice: str = MALE_VOICE,
             if name == "Prepare" and not injected:
                 compatibility_task = video_compat.start_job(job_id, output_dir)
             if name == "Translation" and isinstance(result, dict):
-                report.data["translation"] = {key: result[key] for key in ("chunk_count", "segment_count") if key in result}
-        manifest = result if isinstance(result, dict) and "run_metrics" in result else (_json(paths.tts_manifest_path) if paths.tts_manifest_path.exists() else {})
+                report.data["translation"] = {key: result[key] for key in (
+                    "chunk_count", "segment_count", "cache_hits", "cache_misses"
+                ) if key in result}
+        manifest = _json(paths.tts_manifest_path) if paths.tts_manifest_path.exists() else {}
         _record_tts_diagnostics(report, manifest)
-        metrics, problems = _tts_quality(manifest)
+        metrics, problems = _tts_quality(manifest, paths.job_dir, job_id)
         report.data["quality_problems"] = [_quality_problem(item) for item in problems]
         round_number = 0
         while problems and round_number < max_repair_rounds:
@@ -469,15 +716,20 @@ def run(url: str, *, output_dir: str = "output", voice: str = MALE_VOICE,
                 raise RuntimeError("TTS contains NG segments and no repair stage is configured")
             def repair_round():
                 changes = stages["Repair"]()
+                if not changes or any(
+                    change.get("text_after") == change.get("text_before")
+                    for change in changes
+                ):
+                    raise RuntimeError("Repair made no new translation text; stopping repeated retries.")
                 if not injected:
                     stages["Build"]()
                 return changes, stages["TTS"]()
 
             changes, tts_result = _call_stage(current, repair_round)
             before = {x["segment_id"]: x for x in problems}
-            manifest = tts_result if isinstance(tts_result, dict) else _json(paths.tts_manifest_path)
+            manifest = _json(paths.tts_manifest_path) if paths.tts_manifest_path.exists() else {}
             _record_tts_diagnostics(report, manifest)
-            metrics, problems = _tts_quality(manifest)
+            metrics, problems = _tts_quality(manifest, paths.job_dir, job_id)
             after = {x["segment_id"]: x for x in manifest.get("items", [])}
             next_targets = {}
             for change in changes or []:
@@ -489,6 +741,14 @@ def run(url: str, *, output_dir: str = "output", voice: str = MALE_VOICE,
                 report.data["repairs"].append(entry)
                 if new.get("fit_status") == "ng" and change.get("target_chars") is not None:
                     next_targets[segment_id] = change["target_chars"]
+                if (new.get("fit_status") == "ng"
+                        and _quality_number(old.get("final_tts_duration"))
+                        and _quality_number(new.get("final_tts_duration"))
+                        and new["final_tts_duration"] >= old["final_tts_duration"] - 0.01):
+                    raise RuntimeError(
+                        f"Repair made no measurable duration improvement for {segment_id}; "
+                        "stopping repeated retries."
+                    )
             if next_targets:
                 _tighten_repair_targets(paths.duration_retry_required_path, next_targets)
             report.stage(current, "OK", monotonic() - started, f"remaining_ng={len(problems)}")
@@ -507,8 +767,9 @@ def run(url: str, *, output_dir: str = "output", voice: str = MALE_VOICE,
             report.stage(name, "OK", monotonic() - started); last_success = name
             print(f"{name:.<16} OK  {monotonic() - started:.1f}s")
         current, started = "Audio QA", monotonic()
-        audio_manifest = _json(paths.dub_audio_manifest_path) if paths.dub_audio_manifest_path.exists() else {}
-        qa = _audio_quality(audio_manifest)
+        audio_manifest = (_json(paths.dub_audio_manifest_path)
+                          if paths.dub_audio_manifest_path.exists() else {})
+        qa = _audio_quality(audio_manifest, paths.job_dir, job_id, manifest)
         report.data["audio_qa"] = qa; report.stage(current, "OK", monotonic() - started, qa); last_success = current
         print(f"{current:.<16} OK")
         if compatibility_task is not None:
@@ -522,8 +783,7 @@ def run(url: str, *, output_dir: str = "output", voice: str = MALE_VOICE,
         report.data["quality"]["mux"] = _mux_diagnostics(mux_manifest)
         print(f"{current:.<16} OK  {monotonic() - started:.1f}s")
         current = "Cleanup"
-        if not paths.dubbed_video_path.exists() or not paths.source_video_path.exists():
-            # Unit-injected stages historically omit real media; production never takes this branch.
+        if injected and (not paths.dubbed_video_path.exists() or not paths.source_video_path.exists()):
             _load_lightweight_diagnostics(report, paths)
             report.finalize(success=True, video=paths.dubbed_video_path)
         else:
@@ -558,7 +818,8 @@ def main(argv: list[str] | None = None) -> int:
               (_select_voice() if args.url is None else VoiceChoice(MALE_VOICE)))
     try:
         translation_model = (args.translation_model if args.translation_model is not None else
-                             (_select_translation_model() if args.url is None else None))
+                             (_select_translation_model() if args.url is None else
+                              DEFAULT_CODEX_MODEL_ID))
     except ValueError as exc:
         print(f"Translation model selection failed: {exc}")
         return 1

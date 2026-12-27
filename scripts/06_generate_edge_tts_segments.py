@@ -4,10 +4,13 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
+import os
 import subprocess
 import tempfile
+import threading
 import wave
 from array import array
 from concurrent.futures import ThreadPoolExecutor
@@ -39,9 +42,20 @@ def _measure_wav(path: Path) -> float:
     try:
         with wave.open(str(path), "rb") as reader:
             sample_rate = reader.getframerate()
-            if sample_rate <= 0:
+            channels, width, frames = (
+                reader.getnchannels(), reader.getsampwidth(), reader.getnframes())
+            if sample_rate <= 0 or channels <= 0 or width <= 0 or frames <= 0:
                 raise EdgeTTSError("Edge audio measurement failed.")
-            return reader.getnframes() / float(sample_rate)
+            frame_size = channels * width
+            read_frames = 0
+            while read_frames < frames:
+                data = reader.readframes(min(8192, frames - read_frames))
+                if not data or len(data) % frame_size:
+                    raise EdgeTTSError("Edge audio measurement failed.")
+                read_frames += len(data) // frame_size
+            if read_frames != frames:
+                raise EdgeTTSError("Edge audio measurement failed.")
+            return frames / float(sample_rate)
     except (wave.Error, EOFError, OSError) as exc:
         raise EdgeTTSError("Edge audio measurement failed.") from exc
 
@@ -99,15 +113,70 @@ def _trim_edge_silence(path: Path) -> dict[str, float]:
         raise EdgeTTSError("Edge WAV silence cleanup failed.") from exc
 
 
-def _cache_matches(manifest: dict, item: dict, segment: dict, voice: str, wav: Path) -> bool:
-    return (
+def _segment_fingerprint(segment: dict, voice: str) -> str:
+    payload = {
+        "segment": {key: segment.get(key) for key in ("segment_id", "start", "end", "text")},
+        "voice": voice,
+        "settings": {"max_rate_percent": MAX_RATE_PERCENT,
+                     "silence_policy_version": SILENCE_POLICY_VERSION,
+                     "silence_threshold_dbfs": SILENCE_THRESHOLD_DBFS,
+                     "silence_min_seconds": SILENCE_MIN_SECONDS,
+                     "silence_guard_seconds": SILENCE_GUARD_SECONDS},
+    }
+    return hashlib.sha256(json.dumps(
+        payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")).hexdigest()
+
+
+def _atomic_write(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        "w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", delete=False
+    ) as temporary:
+        temporary.write(content)
+        temporary.flush()
+        os.fsync(temporary.fileno())
+        temporary_path = Path(temporary.name)
+    try:
+        os.replace(temporary_path, path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as artifact:
+        for block in iter(lambda: artifact.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _cache_matches(manifest: dict, item: dict, segment: dict, voice: str, wav: Path,
+                   fingerprint: str | None = None) -> bool:
+    if not isinstance(manifest, dict) or not isinstance(item, dict) or not wav.is_file():
+        return False
+    settings = manifest.get("provider_settings")
+    if not (
         manifest.get("tts_provider") == "edge" and manifest.get("voice") == voice
-        and manifest.get("provider_settings", {}).get("max_rate_percent") == MAX_RATE_PERCENT
-        and manifest.get("provider_settings", {}).get("silence_policy_version") == SILENCE_POLICY_VERSION
+        and isinstance(settings, dict)
+        and settings.get("max_rate_percent") == MAX_RATE_PERCENT
+        and settings.get("silence_policy_version") == SILENCE_POLICY_VERSION
         and item.get("status") in {"generated", "reused"}
-        and wav.exists()
+        and item.get("fingerprint") == fingerprint
         and all(item.get(key) == segment.get(key) for key in ("segment_id", "start", "end", "text"))
-    )
+    ):
+        return False
+    try:
+        if item.get("wav_sha256") != _file_sha256(wav):
+            return False
+        actual_duration = _measure_wav(wav)
+        reported_duration = item.get("final_tts_duration")
+        if not isinstance(reported_duration, (int, float)) or reported_duration <= 0:
+            return False
+        with wave.open(str(wav), "rb") as reader:
+            return abs(actual_duration - reported_duration) <= 1 / reader.getframerate() + 1e-6
+    except (EdgeTTSError, OSError, wave.Error, EOFError):
+        return False
 
 
 def _target_chars(text: str, available: float, raw_duration: float) -> int:
@@ -138,6 +207,32 @@ def _write_retry_artifact(path: Path, items: list[dict]) -> None:
                     encoding="utf-8")
 
 
+def _edge_manifest(job_id: str, voice: str, total: int, items: list[dict]) -> dict:
+    generated = sum(item.get("status") == "generated" for item in items)
+    reused = sum(item.get("status") == "reused" for item in items)
+    skipped_empty = sum(item.get("status") == "skipped_empty" for item in items)
+    failed = sum(item.get("status") == "failed" for item in items)
+    fitted_items = [item for item in items if item.get("status") in {"generated", "reused"}]
+    fit_counts = {
+        "fit_ok_count": sum(item.get("fit_status") == "ok" for item in fitted_items),
+        "fit_fitted_count": sum(item.get("fit_status") == "fitted" for item in fitted_items),
+        "fit_ng_count": sum(item.get("fit_status") == "ng" for item in fitted_items),
+    }
+    return {
+        "schema_version": 1, "job_id": job_id, "tts_provider": "edge", "voice": voice,
+        "provider_settings": {"max_rate_percent": MAX_RATE_PERCENT,
+                              "silence_policy_version": SILENCE_POLICY_VERSION,
+                              "silence_threshold_dbfs": SILENCE_THRESHOLD_DBFS,
+                              "silence_min_seconds": SILENCE_MIN_SECONDS,
+                              "silence_guard_seconds": SILENCE_GUARD_SECONDS},
+        "total_segments": total,
+        "run_metrics": {"selected_units": len(items), "generated_units": generated,
+                        "reused_units": reused, "skipped_empty_units": skipped_empty,
+                        "failed_units": failed, **fit_counts},
+        "items": items,
+    }
+
+
 def generate_job(*, job_id: str, output_dir: str | Path, voice: str = DEFAULT_VOICE,
                  ffmpeg_bin: str = "ffmpeg", resume: bool = False, force: bool = False,
                  workers: int = 4,
@@ -155,37 +250,76 @@ def generate_job(*, job_id: str, output_dir: str | Path, voice: str = DEFAULT_VO
         normalized = json.loads(normalized_path.read_text(encoding="utf-8"))
         unit_meta = {unit.get("unit_id"): unit for unit in normalized.get("units", [])}
     paths.ensure_tts_dirs()
-    old = {}
+    checkpoint_path = paths.tts_dir / "tts_checkpoint.json"
+    old_entries = {}
     if paths.tts_manifest_path.exists():
         old = json.loads(paths.tts_manifest_path.read_text(encoding="utf-8"))
-    old_items = {item.get("segment_id"): item for item in old.get("items", [])}
+        old_entries.update({
+            item.get("index"): (old, item) for item in old.get("items", [])
+            if isinstance(item, dict) and isinstance(item.get("index"), int)
+        })
+    if checkpoint_path.exists():
+        try:
+            checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+            old_entries.update({
+                item.get("index"): (checkpoint, item) for item in checkpoint.get("items", [])
+                if isinstance(item, dict) and isinstance(item.get("index"), int)
+            })
+        except (OSError, UnicodeError, json.JSONDecodeError, AttributeError):
+            pass
     provider = provider or EdgeTTSProvider(voice)
     items = []
+    checkpoint_items = {}
+    checkpoint_lock = threading.Lock()
+
+    def save_checkpoint(item):
+        with checkpoint_lock:
+            checkpoint_items[item["index"]] = item
+            partial = _edge_manifest(
+                job_id, voice, len(segments),
+                [checkpoint_items[index] for index in sorted(checkpoint_items)],
+            )
+            _atomic_write(checkpoint_path, json.dumps(
+                partial, ensure_ascii=False, indent=2
+            ) + "\n")
+
     with tempfile.TemporaryDirectory(prefix="yt_video_dub_edge_") as temporary:
         temp = Path(temporary)
         def generate_segment(index_and_segment):
             index, segment = index_and_segment
             wav = paths.tts_dir / f"segment_{index:06d}.wav"
-            old_item = old_items.get(segment["segment_id"], {})
-            if resume and not force and _cache_matches(old, old_item, segment, voice, wav):
+            fingerprint = _segment_fingerprint(segment, voice)
+            old_manifest, old_item = old_entries.get(index, ({}, {}))
+            if (resume and not force and _cache_matches(
+                    old_manifest, old_item, segment, voice, wav, fingerprint)):
                 item = dict(old_item)
                 item["status"] = "reused"
+                save_checkpoint(item)
                 return item
             available = float(segment["end"]) - float(segment["start"])
             coalesced = bool(unit_meta.get(segment["segment_id"], {}).get("coalesced"))
             if not segment["text"].strip():
-                return {"index": index, **segment, "wav_path": None, "status": "skipped_empty",
+                item = {"index": index, **segment, "wav_path": None, "status": "skipped_empty",
                         "fit_status": "ok", "translation_retry_required": False,
-                        "coalesced": coalesced}
+                        "coalesced": coalesced, "fingerprint": fingerprint}
+                save_checkpoint(item)
+                return item
             native = temp / f"{index:06d}.mp3"
+            descriptor, staged_name = tempfile.mkstemp(
+                prefix=f".{wav.stem}.", suffix=".tmp.wav", dir=paths.tts_dir
+            )
+            os.close(descriptor)
+            staged_wav = Path(staged_name)
             try:
                 provider.synthesize(segment["text"], native, rate_percent=0)
-                converter(native, wav, ffmpeg_bin)
-                silence = silence_handler(wav)
+                converter(native, staged_wav, ffmpeg_bin)
+                silence = silence_handler(staged_wav)
                 raw_duration = float(silence["final_speech_duration"])
                 # Measure the actual cleaned artifact, not a parallel estimate.
-                final_duration = measure(wav)
-                if abs(final_duration - raw_duration) > 1e-4:
+                final_duration = measure(staged_wav)
+                actual_duration = _measure_wav(staged_wav)
+                if (abs(final_duration - raw_duration) > 1e-4
+                        or abs(actual_duration - final_duration) > 1e-4):
                     raise EdgeTTSError("Edge WAV cleanup duration is inconsistent.")
                 rate_percent = 0
                 retry_count = 0
@@ -193,62 +327,56 @@ def generate_job(*, job_id: str, output_dir: str | Path, voice: str = DEFAULT_VO
                     rate_percent = min(MAX_RATE_PERCENT,
                                        max(1, math.ceil((raw_duration / available - 1.0) * 100)))
                     provider.synthesize(segment["text"], native, rate_percent=rate_percent)
-                    converter(native, wav, ffmpeg_bin)
-                    silence = silence_handler(wav)
-                    final_duration = measure(wav)
-                    if abs(final_duration - float(silence["final_speech_duration"])) > 1e-4:
+                    converter(native, staged_wav, ffmpeg_bin)
+                    silence = silence_handler(staged_wav)
+                    final_duration = measure(staged_wav)
+                    actual_duration = _measure_wav(staged_wav)
+                    if (abs(final_duration - float(silence["final_speech_duration"])) > 1e-4
+                            or abs(actual_duration - final_duration) > 1e-4):
                         raise EdgeTTSError("Edge WAV cleanup duration is inconsistent.")
                     retry_count = 1
+                fit_status = ("ok" if final_duration <= available and retry_count == 0 else
+                              "fitted" if final_duration <= available else "ng")
+                with staged_wav.open("rb") as artifact:
+                    os.fsync(artifact.fileno())
+                os.replace(staged_wav, wav)
+                wav_sha256 = _file_sha256(wav)
+                item = {
+                    "index": index, **segment, "wav_path": paths.rel_to_job(wav),
+                    "status": "generated", "tts_provider": "edge", "voice": voice,
+                    "rate": f"+{rate_percent}%", "coalesced": coalesced,
+                    "fingerprint": fingerprint, "wav_sha256": wav_sha256,
+                    "available_duration": round(available, 6),
+                    "raw_tts_duration": round(raw_duration, 6),
+                    "final_tts_duration": round(final_duration, 6), "retry_count": retry_count,
+                    **{key: round(float(silence[key]), 6) for key in (
+                        "original_converted_duration", "removed_leading_silence",
+                        "removed_trailing_silence", "final_speech_duration")},
+                    "duration_ratio": round(final_duration / available, 6) if available > 0 else None,
+                    "speed_scale": round(1.0 + rate_percent / 100.0, 6),
+                    "fit_status": fit_status, "translation_retry_required": fit_status == "ng",
+                }
+                save_checkpoint(item)
+                return item
             except (EdgeTTSError, OSError, EOFError, wave.Error,
                     subprocess.CalledProcessError) as exc:
-                wav.unlink(missing_ok=True)
                 message = str(exc) if isinstance(exc, EdgeTTSError) else "Edge audio processing failed."
-                return {
+                item = {
                     "index": index, **segment, "wav_path": None, "status": "failed",
                     "tts_provider": "edge", "voice": voice, "fit_status": None,
                     "translation_retry_required": False, "error_type": type(exc).__name__,
                     "error_message": message, "coalesced": coalesced,
+                    "fingerprint": fingerprint,
                 }
-            fit_status = ("ok" if final_duration <= available and retry_count == 0 else
-                          "fitted" if final_duration <= available else "ng")
-            return {
-                "index": index, **segment, "wav_path": paths.rel_to_job(wav), "status": "generated",
-                "tts_provider": "edge", "voice": voice, "rate": f"+{rate_percent}%",
-                "coalesced": coalesced,
-                "available_duration": round(available, 6),
-                "raw_tts_duration": round(raw_duration, 6),
-                "final_tts_duration": round(final_duration, 6), "retry_count": retry_count,
-                **{key: round(float(silence[key]), 6) for key in (
-                    "original_converted_duration", "removed_leading_silence",
-                    "removed_trailing_silence", "final_speech_duration")},
-                "duration_ratio": round(final_duration / available, 6) if available > 0 else None,
-                "speed_scale": round(1.0 + rate_percent / 100.0, 6),
-                "fit_status": fit_status, "translation_retry_required": fit_status == "ng",
-            }
+                save_checkpoint(item)
+                return item
+            finally:
+                staged_wav.unlink(missing_ok=True)
         with ThreadPoolExecutor(max_workers=workers) as executor:
             items = list(executor.map(generate_segment, enumerate(segments, start=1)))
-    generated = sum(item.get("status") == "generated" for item in items)
-    reused = sum(item.get("status") == "reused" for item in items)
-    skipped_empty = sum(item.get("status") == "skipped_empty" for item in items)
-    failed = sum(item.get("status") == "failed" for item in items)
-    fitted_items = [item for item in items if item.get("status") in {"generated", "reused"}]
-    fit_counts = {
-        "fit_ok_count": sum(item.get("fit_status") == "ok" for item in fitted_items),
-        "fit_fitted_count": sum(item.get("fit_status") == "fitted" for item in fitted_items),
-        "fit_ng_count": sum(item.get("fit_status") == "ng" for item in fitted_items),
-    }
-    manifest = {"job_id": job_id, "tts_provider": "edge", "voice": voice,
-                "provider_settings": {"max_rate_percent": MAX_RATE_PERCENT,
-                                      "silence_policy_version": SILENCE_POLICY_VERSION,
-                                      "silence_threshold_dbfs": SILENCE_THRESHOLD_DBFS,
-                                      "silence_min_seconds": SILENCE_MIN_SECONDS,
-                                      "silence_guard_seconds": SILENCE_GUARD_SECONDS},
-                "total_segments": len(segments),
-                "run_metrics": {"selected_units": len(segments), "generated_units": generated,
-                                "reused_units": reused, "skipped_empty_units": skipped_empty,
-                                "failed_units": failed, **fit_counts}, "items": items}
-    paths.tts_manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
-                                       encoding="utf-8")
+    manifest = _edge_manifest(job_id, voice, len(segments), items)
+    _atomic_write(paths.tts_manifest_path, json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
+    checkpoint_path.unlink(missing_ok=True)
     _write_retry_artifact(paths.duration_retry_required_path, items)
     return manifest
 

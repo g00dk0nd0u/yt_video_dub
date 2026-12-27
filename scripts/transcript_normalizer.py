@@ -17,19 +17,28 @@ def _key(token: str) -> str:
     return re.sub(r"[^\w']", "", token, flags=re.UNICODE).casefold()
 
 
-def _deduplicate(existing: list[dict[str, Any]], incoming: list[str]) -> list[str]:
+def _deduplicate(
+    existing: list[dict[str, Any]],
+    incoming: list[str],
+    *,
+    start: float,
+    end: float,
+    is_generated: bool,
+) -> list[str]:
     """Remove the longest rolling-caption prefix already at the stream tail."""
+    if not is_generated:
+        return incoming
     old = [_key(item["token"]) for item in existing]
     new = [_key(token) for token in incoming]
     limit = min(len(old), len(new), 40)
-    for size in range(limit, 0, -1):
-        if old[-size:] == new[:size]:
+    for size in range(limit, 1, -1):
+        matched = existing[-size:]
+        rolling_overlap = all(
+            start < item["caption_end"] and end > item["caption_start"]
+            for item in matched
+        )
+        if old[-size:] == new[:size] and rolling_overlap:
             return incoming[size:]
-    # Fully repeated captions may occur slightly behind the current tail.
-    if new and len(new) <= len(old):
-        for offset in range(max(0, len(old) - 40), len(old) - len(new) + 1):
-            if old[offset : offset + len(new)] == new:
-                return []
     return incoming
 
 
@@ -40,6 +49,7 @@ def normalize_segments(
     max_words: int = 35,
     max_duration: float = 15.0,
     min_tts_unit_seconds: float = MIN_TTS_UNIT_SECONDS,
+    is_generated: bool = False,
 ) -> list[dict[str, Any]]:
     """Return ordered, non-overlapping utterances with raw-caption mappings."""
     stream: list[dict[str, Any]] = []
@@ -49,13 +59,19 @@ def normalize_segments(
     )
     for segment_index, segment in enumerate(ordered_segments):
         raw_words = TOKEN_RE.findall(str(segment.get("text", "")))
-        words = _deduplicate(stream, raw_words)
+        window_start = float(segment["start"])
+        fallback_end = float(segment["end"])
+        words = _deduplicate(
+            stream,
+            raw_words,
+            start=window_start,
+            end=fallback_end,
+            is_generated=is_generated,
+        )
         if not words:
             previous = segment
             continue
         removed_prefix = len(raw_words) - len(words)
-        window_start = float(segment["start"])
-        fallback_end = float(segment["end"])
         next_start = (
             float(ordered_segments[segment_index + 1]["start"])
             if segment_index + 1 < len(ordered_segments)
@@ -92,6 +108,8 @@ def normalize_segments(
                     "segment_id": segment["segment_id"],
                     "start": window_start + raw_word_index * token_step,
                     "end": window_start + (raw_word_index + 1) * token_step,
+                    "caption_start": window_start,
+                    "caption_end": fallback_end,
                     "pause_before": pause_before and first_spoken_word,
                 }
             )

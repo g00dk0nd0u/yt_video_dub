@@ -138,6 +138,7 @@ def test_nonretryable_errors_do_not_create_retry_storm(tmp_path, monkeypatch, st
     module = _module()
     calls = []
     if stage == "metadata":
+        monkeypatch.setattr(module, "_require_youtube_runtime", lambda: "deno")
         class BrokenYDL:
             def __init__(self, options): pass
             def __enter__(self): return self
@@ -154,6 +155,44 @@ def test_nonretryable_errors_do_not_create_retry_storm(tmp_path, monkeypatch, st
         with pytest.raises(module.SourceAcquisitionError, match="normalization failure"):
             module._acquire_youtube_source("url", tmp_path)
         assert calls == [module.PRIMARY_STRATEGY.name]
+
+
+def test_youtube_runtime_preflight_requires_supported_deno(monkeypatch):
+    module = _module()
+    monkeypatch.setattr(module.shutil, "which", lambda _name: None)
+    with pytest.raises(module.SourceAcquisitionError,
+                       match="Deno JavaScript runtime was not found.*Deno 2\\.3\\.0 or later"):
+        module._require_youtube_runtime()
+
+
+def test_youtube_metadata_uses_preflighted_deno(monkeypatch):
+    module = _module()
+    observed = {}
+    monkeypatch.setattr(module, "_require_youtube_runtime", lambda: "/usr/bin/deno")
+
+    class FakeYDL:
+        def __init__(self, options):
+            observed["options"] = options
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def extract_info(self, *_args, **_kwargs): return {"id": "video"}
+
+    monkeypatch.setattr(module, "YoutubeDL", FakeYDL)
+    assert module._extract_youtube_metadata("permitted test fixture") == {"id": "video"}
+    assert observed["options"]["js_runtimes"] == {"deno": {"path": "/usr/bin/deno"}}
+
+
+@pytest.mark.parametrize("version,should_pass", [("deno 2.3.0", True), ("deno 1.46.0", False)])
+def test_youtube_runtime_preflight_checks_deno_version(monkeypatch, version, should_pass):
+    module = _module()
+    monkeypatch.setattr(module.shutil, "which", lambda _name: "/usr/bin/deno")
+    monkeypatch.setattr(module.subprocess, "run", lambda *_args, **_kwargs:
+                        type("Result", (), {"stdout": version})())
+    if should_pass:
+        assert module._require_youtube_runtime() == "/usr/bin/deno"
+    else:
+        with pytest.raises(module.SourceAcquisitionError, match="Deno 2.3.0"):
+            module._require_youtube_runtime()
 
 
 def test_failed_strategy_cleans_partial_and_never_creates_canonical(tmp_path, monkeypatch):

@@ -1,4 +1,4 @@
-edge-tts
-requests
-youtube-transcript-api
-yt-dlp
+edge-tts==7.4.3
+requests==2.34.2
+youtube-transcript-api==1.2.6
+yt-dlp[default]==2026.12.12

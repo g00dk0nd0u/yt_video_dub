@@ -41,8 +41,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--chunk-size",
         type=int,
-        default=10,
-        help="Maximum segment count per translation chunk. Default: 10",
+        default=50,
+        help="Maximum segment count per translation chunk. Default: 50",
     )
     return parser
 

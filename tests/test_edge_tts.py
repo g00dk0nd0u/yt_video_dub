@@ -14,6 +14,13 @@ def _silence(duration):
                       "final_speech_duration": duration}
 
 
+def _write_wav(path, duration):
+    rate = 24000
+    with wave.open(str(path), "wb") as writer:
+        writer.setparams((1, 2, rate, 0, "NONE", "not compressed"))
+        writer.writeframes(b"\0\0" * round(rate * duration))
+
+
 def test_edge_provider_default_alternate_and_error(tmp_path):
     from providers.tts.edge import DEFAULT_VOICE, EdgeTTSError, EdgeTTSProvider
 
@@ -56,9 +63,9 @@ def test_edge_duration_fitting_and_provider_cache(tmp_path, load_script):
             rates.append(rate_percent)
             output.write_bytes(b"mp3")
     def convert(source, target, ffmpeg):
-        target.write_bytes(b"wav")
+        _write_wav(target, next(durations))
     def clean(target):
-        duration = next(durations); measured[target] = duration
+        duration = module._measure_wav(target); measured[target] = duration
         return {"original_converted_duration": duration, "removed_leading_silence": 0,
                 "removed_trailing_silence": 0, "final_speech_duration": duration}
     manifest = module.generate_job(
@@ -102,7 +109,7 @@ def test_edge_workers_run_independent_segments_in_parallel(tmp_path, load_script
                 active -= 1
 
     module.generate_job(job_id="job", output_dir=tmp_path, provider=Provider(), workers=2,
-                        converter=lambda _source, target, _ffmpeg: target.write_bytes(b"wav"),
+                        converter=lambda _source, target, _ffmpeg: _write_wav(target, .5),
                         measure=lambda _: .5, silence_handler=_silence(.5))
     assert maximum == 2
 
@@ -132,7 +139,7 @@ def test_edge_partial_failure_continues_and_resume_repairs_only_failure(tmp_path
             output.write_bytes(b"mp3")
 
     def convert(source, target, ffmpeg):
-        target.write_bytes(b"wav")
+        _write_wav(target, .8)
 
     first = module.generate_job(job_id="job", output_dir=tmp_path, provider=FirstProvider(),
                                 converter=convert, measure=lambda _: 0.8,
@@ -191,7 +198,7 @@ def test_edge_resume_reuses_unchanged_and_regenerates_changed_text(tmp_path, loa
         def __init__(self): self.calls = []
         def synthesize(self, text, output, rate_percent=0):
             self.calls.append(text); output.write_bytes(b"mp3")
-    def convert(source, target, ffmpeg): target.write_bytes(b"wav")
+    def convert(source, target, ffmpeg): _write_wav(target, .5)
     first = Provider()
     module.generate_job(job_id="job", output_dir=tmp_path, provider=first,
                         converter=convert, measure=lambda _: .5, silence_handler=_silence(.5))
@@ -203,6 +210,94 @@ def test_edge_resume_reuses_unchanged_and_regenerates_changed_text(tmp_path, loa
                                  silence_handler=_silence(.5))
     assert second.calls == ["changed"]
     assert [x["status"] for x in result["items"]] == ["reused", "generated", "reused"]
+
+
+def test_edge_interrupted_run_checkpoints_and_resumes_completed_audio(tmp_path, load_script):
+    module = load_script("06_generate_edge_tts_segments.py")
+    directory = tmp_path / "job/.cache/work/05_segments"
+    directory.mkdir(parents=True)
+    (directory / "translated_segments.json").write_text(json.dumps({"segments": [
+        {"segment_id": "one", "start": 0, "end": 1, "text": "one"},
+        {"segment_id": "two", "start": 1, "end": 2, "text": "two"},
+    ]}))
+
+    class InterruptedProvider:
+        def synthesize(self, text, output, rate_percent=0):
+            if text == "two":
+                raise KeyboardInterrupt
+            output.write_bytes(b"mp3")
+
+    def convert(source, target, ffmpeg):
+        _write_wav(target, .5)
+
+    with pytest.raises(KeyboardInterrupt):
+        module.generate_job(job_id="job", output_dir=tmp_path,
+                            provider=InterruptedProvider(), converter=convert,
+                            measure=module._measure_wav, silence_handler=_silence(.5), workers=1)
+    checkpoint_path = tmp_path / "job/.cache/work/06_tts/tts_checkpoint.json"
+    checkpoint = json.loads(checkpoint_path.read_text())
+    assert [item["segment_id"] for item in checkpoint["items"]] == ["one"]
+
+    calls = []
+    class ResumingProvider:
+        def synthesize(self, text, output, rate_percent=0):
+            calls.append(text)
+            output.write_bytes(b"mp3")
+
+    result = module.generate_job(job_id="job", output_dir=tmp_path,
+                                 provider=ResumingProvider(), converter=convert,
+                                 measure=module._measure_wav, resume=True,
+                                 silence_handler=_silence(.5), workers=1)
+    assert calls == ["two"]
+    assert [item["status"] for item in result["items"]] == ["reused", "generated"]
+    assert not checkpoint_path.exists()
+
+
+def test_edge_resume_rejects_corrupt_wav_and_preserves_old_file_on_failure(tmp_path, load_script):
+    module = load_script("06_generate_edge_tts_segments.py")
+    segments = _write_segments(tmp_path)
+
+    class Provider:
+        def __init__(self, fail=False):
+            self.calls, self.fail = [], fail
+        def synthesize(self, text, output, rate_percent=0):
+            self.calls.append(text)
+            if self.fail:
+                raise EdgeTTSError("offline")
+            output.write_bytes(b"mp3")
+
+    def convert(source, target, ffmpeg): _write_wav(target, .5)
+    first = Provider()
+    module.generate_job(job_id="job", output_dir=tmp_path, provider=first,
+                        converter=convert, measure=module._measure_wav,
+                        silence_handler=_silence(.5))
+    wav_path = tmp_path / "job/.cache/work/06_tts/segment_000001.wav"
+    wav_path.write_bytes(wav_path.read_bytes()[:-20])
+    second = Provider()
+    module.generate_job(job_id="job", output_dir=tmp_path, provider=second,
+                        converter=convert, measure=module._measure_wav, resume=True,
+                        silence_handler=_silence(.5))
+    assert second.calls == ["one"]
+
+    wav_bytes = bytearray(wav_path.read_bytes())
+    wav_bytes[-1] = 1
+    wav_path.write_bytes(wav_bytes)
+    third = Provider()
+    module.generate_job(job_id="job", output_dir=tmp_path, provider=third,
+                        converter=convert, measure=module._measure_wav, resume=True,
+                        silence_handler=_silence(.5))
+    assert third.calls == ["one"]
+
+    old_bytes = wav_path.read_bytes()
+    segments[0]["text"] = "changed"
+    (tmp_path / "job/.cache/work/05_segments/translated_segments.json").write_text(
+        json.dumps({"segments": segments}))
+    failed = Provider(fail=True)
+    result = module.generate_job(job_id="job", output_dir=tmp_path, provider=failed,
+                                 converter=convert, measure=module._measure_wav,
+                                 silence_handler=_silence(.5))
+    assert result["items"][0]["status"] == "failed"
+    assert wav_path.read_bytes() == old_bytes
 
 
 def test_edge_conservative_boundary_silence_cleanup_preserves_voice(tmp_path, load_script):

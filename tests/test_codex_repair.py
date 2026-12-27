@@ -45,6 +45,26 @@ def test_repair_translations_changes_only_selected_text(tmp_path):
     assert [x["segment_id"] for x in changes] == ["repair"]
 
 
+def test_repair_timeout_is_bounded_and_sanitized(tmp_path):
+    source, output, manifest, retry, rules = _job(tmp_path)
+    observed = {}
+
+    def runner(command, cwd, **kwargs):
+        observed.update(kwargs)
+        raise subprocess.TimeoutExpired(command, kwargs["timeout"],
+                                        output="private translation", stderr="secret token")
+
+    with pytest.raises(CodexTranslationError) as error:
+        repair_translations(retry_path=retry, input_dir=source, output_dir=output,
+                            manifest_path=manifest, rules_path=rules, codex_bin="python",
+                            runner=runner)
+    assert observed["timeout"] == 600
+    assert "repair timed out" in str(error.value)
+    assert "private translation" not in str(error.value)
+    assert "secret token" not in str(error.value)
+    assert "no automatic retry" in str(error.value)
+
+
 def test_repair_prompt_prioritizes_spoken_duration_and_japanese_shortening(tmp_path):
     source, output, manifest, retry, rules = _job(tmp_path)
     commands = []
@@ -64,7 +84,7 @@ def test_repair_prompt_prioritizes_spoken_duration_and_japanese_shortening(tmp_p
     assert "よね" in prompt
 
 
-@pytest.mark.parametrize("model", [None, "gpt-5.6-luna", "future-model-test"])
+@pytest.mark.parametrize("model", [None, "gpt-6.1-terra", "future-model-test"])
 def test_repair_model_argument(tmp_path, model):
     source, output, manifest, retry, rules = _job(tmp_path)
     commands = []
@@ -77,7 +97,7 @@ def test_repair_model_argument(tmp_path, model):
     repair_translations(retry_path=retry, input_dir=source, output_dir=output,
         manifest_path=manifest, rules_path=rules, codex_bin="python", runner=capture, model=model)
     if model is None:
-        assert "--model" not in commands[0]
+        assert commands[0][commands[0].index("--model") + 1] == "gpt-6-luna"
     else:
         assert commands[0][commands[0].index("--model") + 1] == model
 

@@ -7,6 +7,7 @@ from pathlib import Path
 
 
 DEFAULT_REGISTRY_PATH = Path(__file__).resolve().parent.parent / "config/codex_models.json"
+DEFAULT_CODEX_MODEL_ID = "gpt-6-luna"
 
 
 def load_codex_models(path: Path = DEFAULT_REGISTRY_PATH) -> list[dict[str, str]]:

@@ -1,9 +1,11 @@
 import importlib.util
 import inspect
 import io
+from functools import wraps
 import threading
 import time
 import types
+import wave
 from pathlib import Path
 
 import pytest
@@ -15,7 +17,134 @@ def _module():
     spec = importlib.util.spec_from_file_location("default_runner", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    production_run = module.run
+    @wraps(production_run)
+    def run_with_valid_test_manifests(url, **kwargs):
+        return production_run(url, **_with_valid_test_manifests(module, url, kwargs))
+    module.run = run_with_valid_test_manifests
+    module._run_without_test_manifests = production_run
     return module
+
+
+def _write_test_wav(path, duration):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rate = 16000
+    with wave.open(str(path), "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(rate)
+        wav.writeframes(b"\0\0" * max(1, round(rate * duration)))
+
+
+def _publish_fake_tts(job_dir, job_id, result, provider="edge"):
+    raw_items = result.get("items", []) if isinstance(result, dict) else []
+    if not raw_items:
+        raw_items = [{"segment_id": "u1", "start": 0.0, "end": 1.0,
+                      "text": "translated", "fit_status": "ok"}]
+    items, expected = [], []
+    for index, raw in enumerate(raw_items, 1):
+        item = dict(raw)
+        item.setdefault("index", index)
+        item.setdefault("segment_id", f"u{index}")
+        item.setdefault("start", float(index - 1))
+        item.setdefault("end", float(index))
+        item.setdefault("text", "translated")
+        item.setdefault("status", "generated")
+        if item["status"] == "failed":
+            item.setdefault("fit_status", None)
+        else:
+            item.setdefault("fit_status", "ok")
+        expected.append({"segment_id": item["segment_id"], "start": item["start"],
+                         "end": item["end"], "text": item["text"]})
+        if item["status"] in {"generated", "reused"}:
+            duration = float(item.get("final_tts_duration", .5))
+            item["final_tts_duration"] = duration
+            item["wav_path"] = f".cache/work/06_tts/segment_{index:06}.wav"
+            _write_test_wav(job_dir / item["wav_path"], duration)
+        elif item["status"] == "skipped_empty":
+            item["text"] = ""
+            item["wav_path"] = None
+        items.append(item)
+    segment_path = job_dir / ".cache/work/05_segments/translated_segments.json"
+    segment_path.parent.mkdir(parents=True, exist_ok=True)
+    segment_path.write_text(json.dumps({"segments": expected}), encoding="utf-8")
+    statuses = {name: sum(item["status"] == name for item in items)
+                for name in ("generated", "reused", "skipped_empty", "failed")}
+    fitted = [item for item in items if item["status"] in {"generated", "reused"}]
+    metrics = {
+        "selected_units": len(items), "generated_units": statuses["generated"],
+        "reused_units": statuses["reused"],
+        "skipped_empty_units": statuses["skipped_empty"],
+        "failed_units": statuses["failed"],
+        "fit_ok_count": sum(item["fit_status"] == "ok" for item in fitted),
+        "fit_fitted_count": sum(item["fit_status"] == "fitted" for item in fitted),
+        "fit_ng_count": sum(item["fit_status"] == "ng" for item in fitted),
+    }
+    manifest = {"schema_version": 1, "job_id": job_id, "tts_provider": provider, "total_segments": len(items),
+                "run_metrics": metrics, "items": items}
+    path = job_dir / ".cache/work/06_tts/tts_manifest.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    return manifest
+
+
+def _publish_fake_audio(job_dir, job_id):
+    tts = json.loads((job_dir / ".cache/work/06_tts/tts_manifest.json").read_text())
+    items, timeline_end = [], 0.0
+    for item in tts["items"]:
+        start, end = item["start"], item["end"]
+        actual_end = (start if item["status"] == "skipped_empty"
+                      else min(end, start + item["final_tts_duration"]))
+        timeline_end = max(timeline_end, actual_end)
+        items.append({
+            "index": item["index"], "segment_id": item["segment_id"],
+            "status": item["status"], "target_start": start, "target_end": end,
+            "actual_start": start, "actual_end": actual_end,
+            "actual_tts_duration": actual_end - start,
+            "timing_status": "skipped_empty" if item["status"] == "skipped_empty" else "ok",
+            "clipped": False, "warning": None,
+        })
+    _write_test_wav(job_dir / ".cache/work/07_audio/dub_audio.wav", max(timeline_end, .01))
+    manifest = {"schema_version": 1, "job_id": job_id,
+                "total_items": len(items), "processed_items": len(items),
+                "warnings_count": 0,
+                "wav_params": {"nchannels": 1, "sampwidth": 2, "framerate": 16000,
+                               "comptype": "NONE", "compname": "not compressed"},
+                "items": items,
+                "output_wav": ".cache/work/07_audio/dub_audio.wav"}
+    path = job_dir / ".cache/work/07_audio/dub_audio_manifest.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    return manifest
+
+
+def _with_valid_test_manifests(module, url, kwargs):
+    stages = kwargs.get("stages")
+    if stages is None or "TTS" not in stages or "Audio" not in stages:
+        return kwargs
+    stages = dict(stages)
+    _, job_id = module._canonical_youtube_input(url)
+    job_dir = Path(kwargs.get("output_dir", "output")) / job_id
+    tts_path = job_dir / ".cache/work/06_tts/tts_manifest.json"
+
+    original_tts = stages["TTS"]
+
+    def write_tts():
+        result = original_tts()
+        _publish_fake_tts(job_dir, job_id, result)
+        return result
+
+    original_audio = stages["Audio"]
+
+    def write_audio():
+        result = original_audio()
+        _publish_fake_audio(job_dir, job_id)
+        return result
+
+    stages["TTS"] = write_tts
+    stages["Audio"] = write_audio
+    kwargs["stages"] = stages
+    return kwargs
 
 
 def test_stage_order_job_propagation_and_canonical_path(tmp_path):
@@ -37,7 +166,11 @@ def _install_default_workflow_fakes(module, monkeypatch, tmp_path, calls, task):
     def translation_provider(_name):
         return lambda **_kwargs: calls.append("Translation") or {}
     monkeypatch.setattr(providers, "translation_provider", translation_provider)
-    monkeypatch.setattr(codex_cli, "repair_translations", lambda **_kwargs: [])
+    monkeypatch.setattr(codex_cli, "repair_translations", lambda **_kwargs: [
+        {"segment_id": "u1", "text_before": "before", "text_after": "after"}])
+    monkeypatch.setattr(module, "_compact_success",
+                        lambda paths, report: report.finalize(
+                            success=True, video=paths.dubbed_video_path))
 
     def prepare(_args):
         calls.append("Prepare")
@@ -46,23 +179,19 @@ def _install_default_workflow_fakes(module, monkeypatch, tmp_path, calls, task):
         path.write_text(json.dumps({"acquisition": {}}))
     def audio(_args):
         calls.append("Audio")
-        path = job / ".cache/work/07_audio/dub_audio_manifest.json"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({"warnings_count": 0, "items": []}))
+        _publish_fake_audio(job, "abc123")
     def aivis(args):
         calls.append(("Aivis TTS", args))
-        path = job / ".cache/work/06_tts/tts_manifest.json"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({"tts_provider": "aivis", "speaker_id": 42,
-            "voice": "42", "run_metrics": {"failed_units": 0, "fit_ng_count": 0},
-            "items": []}))
+        _publish_fake_tts(job, "abc123", {}, provider="aivis")
         return 0
+    def edge_tts(**_kwargs):
+        calls.append("TTS")
+        return _publish_fake_tts(job, "abc123", {})
     modules = {
         "run_prepare.py": types.SimpleNamespace(main=prepare),
         "04_build_translated_segments.py": types.SimpleNamespace(main=lambda _a: calls.append("Build")),
         "05_preflight_local_run.py": types.SimpleNamespace(main=lambda _a: calls.append("Preflight")),
-        "06_generate_edge_tts_segments.py": types.SimpleNamespace(generate_job=lambda **_k:
-            calls.append("TTS") or {"run_metrics": {"failed_units": 0, "fit_ng_count": 0}, "items": []}),
+        "06_generate_edge_tts_segments.py": types.SimpleNamespace(generate_job=edge_tts),
         "06_generate_tts_segments.py": types.SimpleNamespace(main=aivis),
         "07_build_dub_audio.py": types.SimpleNamespace(main=audio),
         "08_mux_video.py": types.SimpleNamespace(mux_job=lambda **kwargs:
@@ -88,6 +217,21 @@ def test_default_workflow_starts_compatibility_before_translation(tmp_path, monk
     assert mux_call[1]["compatibility_background_used"] is True
 
 
+def test_default_workflow_does_not_skip_cleanup_for_missing_media(tmp_path, monkeypatch):
+    module = _module()
+    calls = []
+    task = types.SimpleNamespace(finish=lambda: {}, cancel=lambda: None)
+    _install_default_workflow_fakes(module, monkeypatch, tmp_path, calls, task)
+    def cleanup(paths, _report):
+        assert not paths.dubbed_video_path.exists()
+        assert not paths.source_video_path.exists()
+        raise RuntimeError("production media validation ran")
+    monkeypatch.setattr(module, "_compact_success", cleanup)
+
+    with pytest.raises(RuntimeError, match="Cleanup failed: production media validation ran"):
+        module.run("https://youtu.be/abc123", output_dir=str(tmp_path))
+
+
 def test_aivis_selection_routes_style_id_and_records_serial_configuration(tmp_path, monkeypatch):
     module = _module(); calls = []
     task = types.SimpleNamespace(finish=lambda: {}, cancel=lambda: None)
@@ -103,7 +247,7 @@ def test_aivis_selection_routes_style_id_and_records_serial_configuration(tmp_pa
     configuration = json.loads((tmp_path / "abc123/.cache/diagnostic.json").read_text())["configuration"]
     assert configuration == {"tts_engine": "aivis", "japanese_voice": "42",
         "voice_label": "AivisSpeech：話者（通常）", "speaker_id": 42,
-        "translation_model": None,
+        "translation_model": "gpt-6-luna",
         "tts_worker_count": 1, "max_repair_rounds": 5,
         "fixed_source_timeline": True, "original_audio_db": -38.0}
 
@@ -215,12 +359,22 @@ def test_model_menu_reprompts_empty_and_invalid_selection(monkeypatch, capsys):
     module = _module()
     monkeypatch.setattr(module, "load_codex_models", lambda: [
         {"id": "second", "label": "Second"}, {"id": "future", "label": "Future"}])
-    answers = iter(["", "3", "2"])
+    answers = iter(["invalid", "3", "2"])
     monkeypatch.setattr("builtins.input", lambda _prompt: next(answers))
     assert module._select_translation_model() == "future"
     output = capsys.readouterr().out
     assert "1. Second\n2. Future" in output
     assert output.count("1 から 2 の番号を入力してください。") == 2
+
+
+def test_model_menu_empty_selection_uses_gpt_6_luna(monkeypatch):
+    module = _module()
+    monkeypatch.setattr(module, "load_codex_models", lambda: [
+        {"id": "gpt-6-luna", "label": "GPT-6 Luna"},
+        {"id": "other", "label": "Other"},
+    ])
+    monkeypatch.setattr("builtins.input", lambda _prompt: "")
+    assert module._select_translation_model() == "gpt-6-luna"
 
 
 def test_model_menu_automatically_displays_synthetic_fifth_entry(monkeypatch, capsys):
@@ -244,7 +398,7 @@ def test_explicit_future_model_bypasses_registry_and_is_trimmed(monkeypatch, tmp
     assert used == ["future-model-test"]
 
 
-def test_url_without_model_is_noninteractive_and_does_not_load_registry(monkeypatch, tmp_path):
+def test_url_without_model_uses_explicit_default_without_loading_registry(monkeypatch, tmp_path):
     module = _module(); used = []
     monkeypatch.setattr("builtins.input", lambda _prompt: (_ for _ in ()).throw(
         AssertionError("must not prompt")))
@@ -254,7 +408,7 @@ def test_url_without_model_is_noninteractive_and_does_not_load_registry(monkeypa
                         used.append(kwargs["translation_model"]) or tmp_path / "video.mp4")
     monkeypatch.setattr(module.os, "chdir", lambda _path: None)
     assert module.main(["--url", "OEkxKdhtQng"]) == 0
-    assert used == [None]
+    assert used == ["gpt-6-luna"]
 
 
 def test_blank_explicit_model_is_rejected(monkeypatch):
@@ -291,17 +445,20 @@ def test_pipeline_propagates_model_to_translation_repair_and_diagnostic(tmp_path
     monkeypatch.setattr(providers, "translation_provider", lambda _name:
                         lambda **kwargs: models.append(("translation", kwargs["model"])) or {})
     monkeypatch.setattr(codex_cli, "repair_translations", lambda **kwargs:
-                        models.append(("repair", kwargs["model"])) or [])
+                        models.append(("repair", kwargs["model"])) or [
+                            {"segment_id": "u1", "text_before": "before", "text_after": "after"}])
     original_load = module._load
     tts_runs = iter([
         {"run_metrics": {"failed_units": 0, "fit_ng_count": 1},
-         "items": [{"segment_id": "u1", "fit_status": "ng"}]},
+         "items": [{"segment_id": "u1", "fit_status": "ng",
+                    "final_tts_duration": 1.5}]},
         {"run_metrics": {"failed_units": 0, "fit_ng_count": 0}, "items": []},
     ])
 
     def load(filename):
         if filename == "06_generate_edge_tts_segments.py":
-            return types.SimpleNamespace(generate_job=lambda **_kwargs: next(tts_runs))
+            return types.SimpleNamespace(generate_job=lambda **_kwargs:
+                _publish_fake_tts(tmp_path / "abc123", "abc123", next(tts_runs)))
         return original_load(filename)
 
     monkeypatch.setattr(module, "_load", load)
@@ -314,14 +471,14 @@ def test_pipeline_propagates_model_to_translation_repair_and_diagnostic(tmp_path
     assert configuration["translation_model"] == "future-model-test"
 
 
-def test_diagnostic_records_default_model_as_null(tmp_path):
+def test_diagnostic_records_explicit_default_model(tmp_path):
     module = _module()
     stages = {name: (lambda: None) for name in
               ("Prepare", "Translation", "Build", "Preflight", "TTS", "Audio", "Mux")}
     module.run("https://youtu.be/abc123", output_dir=str(tmp_path), stages=stages)
     configuration = json.loads(
         (tmp_path / "abc123/.cache/diagnostic.json").read_text())["configuration"]
-    assert configuration["translation_model"] is None
+    assert configuration["translation_model"] == "gpt-6-luna"
 
 
 class _SpeakersResponse:
@@ -626,7 +783,8 @@ def test_ng_fails_before_audio_and_finalizes_diagnostic(tmp_path):
     stages = {name: (lambda name=name: calls.append(name)) for name in
               ("Prepare", "Translation", "Build", "Preflight", "Audio", "Mux")}
     stages["TTS"] = lambda: {"run_metrics": {"failed_units": 0, "fit_ng_count": 1},
-                              "items": [{"segment_id": "s1", "fit_status": "ng"}]}
+                              "items": [{"segment_id": "s1", "fit_status": "ng",
+                                         "final_tts_duration": 1.5}]}
     with pytest.raises(RuntimeError, match="no repair stage"):
         module.run("https://youtu.be/abc123", output_dir=str(tmp_path), stages=stages)
     assert "Audio" not in calls and "Mux" not in calls
@@ -675,13 +833,14 @@ def test_remaining_ng_after_five_rounds_never_muxes(tmp_path):
     module = _module()
     calls = []
     ng = {"run_metrics": {"failed_units": 0, "fit_ng_count": 1},
-          "items": [{"segment_id": "x", "fit_status": "ng"}]}
+          "items": [{"segment_id": "x", "fit_status": "ng",
+                     "final_tts_duration": 1.5}]}
     stages = {name: (lambda name=name: calls.append(name)) for name in
               ("Prepare", "Translation", "Build", "Preflight", "Audio", "Mux")}
     stages.update(TTS=lambda: ng, Repair=lambda: calls.append("Repair") or [])
-    with pytest.raises(RuntimeError, match="after 5 repair rounds"):
+    with pytest.raises(RuntimeError, match="no new translation text"):
         module.run("https://youtu.be/abc123", output_dir=str(tmp_path), stages=stages)
-    assert calls.count("Repair") == 5
+    assert calls.count("Repair") == 1
     assert "Audio" not in calls and "Mux" not in calls
 
 
@@ -698,7 +857,9 @@ def test_repair_can_succeed_in_rounds_three_through_five(tmp_path, success_round
         tts_call += 1
         return {"run_metrics": {"failed_units": 0,
                                  "fit_ng_count": int(fit_status == "ng")},
-                "items": [{"segment_id": "x", "fit_status": fit_status,
+                "items": [{"segment_id": "x", "start": 0,
+                           "end": 2.0 - .1 * success_round,
+                           "fit_status": fit_status,
                            "final_tts_duration": duration}]}
 
     def audio():
@@ -719,7 +880,7 @@ def test_repair_can_succeed_in_rounds_three_through_five(tmp_path, success_round
     assert "Audio" in calls and "Mux" in calls
 
 
-def test_unchanged_repair_runs_all_five_rounds_before_fail_closed(tmp_path):
+def test_unchanged_repair_stops_before_repeating_codex_call(tmp_path):
     module = _module(); calls = []
     ng = {"run_metrics": {"failed_units": 0, "fit_ng_count": 1}, "items": [
         {"segment_id": "x", "text": "same", "fit_status": "ng", "final_tts_duration": 2.0}]}
@@ -728,13 +889,13 @@ def test_unchanged_repair_runs_all_five_rounds_before_fail_closed(tmp_path):
     stages["TTS"] = lambda: ng
     stages["Repair"] = lambda: calls.append("Repair") or [{"segment_id": "x",
         "text_before": "same", "text_after": "same"}]
-    with pytest.raises(RuntimeError, match="fit_ng_count=1"):
+    with pytest.raises(RuntimeError, match="no new translation text"):
         module.run("https://youtu.be/abc123", output_dir=str(tmp_path), stages=stages)
-    assert calls.count("Repair") == 5
+    assert calls.count("Repair") == 1
     assert "Audio" not in calls and "Mux" not in calls
 
 
-def test_repairs_continue_through_unchanged_and_small_duration_improvements(tmp_path):
+def test_unchanged_repair_text_is_not_repeated(tmp_path):
     module = _module(); calls = []
     texts = iter([
         ("最高ですよね。", "最高ですよね。"),
@@ -742,7 +903,6 @@ def test_repairs_continue_through_unchanged_and_small_duration_improvements(tmp_
         ("最高ですよ。", "最高です。"),
         ("最高です。", "最高。"),
     ])
-    targets = iter([5, 4, 3, 2])
     tts_results = iter([
         {"run_metrics": {"failed_units": 0, "fit_ng_count": 1}, "items": [
             {"segment_id": "utt_0014", "fit_status": "ng", "final_tts_duration": 1.235375}]},
@@ -760,7 +920,7 @@ def test_repairs_continue_through_unchanged_and_small_duration_improvements(tmp_
         calls.append("Repair")
         before, after = next(texts)
         return [{"segment_id": "utt_0014", "text_before": before,
-                 "text_after": after, "target_chars": next(targets)}]
+                 "text_after": after, "target_chars": 5}]
 
     def audio():
         calls.append("Audio")
@@ -772,15 +932,10 @@ def test_repairs_continue_through_unchanged_and_small_duration_improvements(tmp_
               ("Prepare", "Translation", "Build", "Preflight", "Mux")}
     stages.update(TTS=lambda: next(tts_results), Repair=repair, Audio=audio)
 
-    module.run("https://youtu.be/abc123", output_dir=str(tmp_path), stages=stages)
-
-    assert calls.count("Repair") == 4
-    assert "Audio" in calls and "Mux" in calls
-    repairs = json.loads((tmp_path / "abc123/.cache/diagnostic.json").read_text())["repairs"]
-    assert len(repairs) == 4
-    assert all({"repair_round", "segment_id", "text_before", "text_after", "target_chars",
-                "duration_before", "duration_after", "final_fit_status"} <= row.keys()
-               for row in repairs)
+    with pytest.raises(RuntimeError, match="no new translation text"):
+        module.run("https://youtu.be/abc123", output_dir=str(tmp_path), stages=stages)
+    assert calls.count("Repair") == 1
+    assert "Audio" not in calls and "Mux" not in calls
 
 
 def test_tighten_repair_target_is_gradual_each_round(tmp_path):
@@ -812,10 +967,10 @@ def test_duration_no_progress_runs_all_five_rounds(tmp_path):
     stages.update(TTS=tts, Repair=lambda: calls.append("Repair") or [{
         "segment_id": "x", "text_before": "long", "text_after": "short"}])
 
-    with pytest.raises(RuntimeError, match="after 5 repair rounds"):
+    with pytest.raises(RuntimeError, match="no measurable duration improvement"):
         module.run("https://youtu.be/abc123", output_dir=str(tmp_path), stages=stages)
 
-    assert calls.count("Repair") == 5
+    assert calls.count("Repair") == 1
     assert "Audio" not in calls and "Mux" not in calls
 
 
