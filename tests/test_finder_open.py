@@ -93,7 +93,8 @@ def test_successful_normal_dub_opens_job_dir(tmp_path, monkeypatch):
             "output_wav": ".cache/work/07_audio/dub_audio.wav",
             "items": [{"index": 1, "segment_id": "u1", "status": "generated",
                        "target_start": 0.0, "target_end": 1.0, "actual_start": 0.0,
-                       "actual_end": 0.5, "timing_status": "ok", "clipped": False,
+                       "actual_end": 0.5, "actual_tts_duration": 0.5,
+                       "timing_status": "ok", "clipped": False,
                        "warning": None}],
         }
         manifest_path = job_dir / ".cache/work/07_audio/dub_audio_manifest.json"

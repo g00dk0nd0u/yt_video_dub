@@ -100,6 +100,7 @@ def _publish_fake_audio(job_dir, job_id):
             "index": item["index"], "segment_id": item["segment_id"],
             "status": item["status"], "target_start": start, "target_end": end,
             "actual_start": start, "actual_end": actual_end,
+            "actual_tts_duration": actual_end - start,
             "timing_status": "skipped_empty" if item["status"] == "skipped_empty" else "ok",
             "clipped": False, "warning": None,
         })
@@ -835,7 +836,8 @@ def test_repair_can_succeed_in_rounds_three_through_five(tmp_path, success_round
         tts_call += 1
         return {"run_metrics": {"failed_units": 0,
                                  "fit_ng_count": int(fit_status == "ng")},
-                "items": [{"segment_id": "x", "fit_status": fit_status,
+                "items": [{"segment_id": "x", "start": 0, "end": 3,
+                           "fit_status": fit_status,
                            "final_tts_duration": duration}]}
 
     def audio():

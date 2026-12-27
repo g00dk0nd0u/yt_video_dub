@@ -259,10 +259,22 @@ def _wav_duration(path: Path, label: str) -> tuple[float, int]:
     try:
         with wave.open(str(path), "rb") as wav:
             frames, rate = wav.getnframes(), wav.getframerate()
+            channels, width = wav.getnchannels(), wav.getsampwidth()
+            if frames <= 0 or rate <= 0 or channels <= 0 or width <= 0:
+                raise RuntimeError(f"Invalid {label} WAV duration: {path}")
+            frame_size = channels * width
+            read_frames = 0
+            while read_frames < frames:
+                data = wav.readframes(min(8192, frames - read_frames))
+                if not data or len(data) % frame_size:
+                    raise RuntimeError(f"Truncated {label} WAV data: {path}")
+                read_frames += len(data) // frame_size
+            if read_frames != frames:
+                raise RuntimeError(f"Truncated {label} WAV data: {path}")
+    except RuntimeError:
+        raise
     except (OSError, EOFError, wave.Error) as exc:
         raise RuntimeError(f"Invalid {label} WAV file: {path}") from exc
-    if frames <= 0 or rate <= 0:
-        raise RuntimeError(f"Invalid {label} WAV duration: {path}")
     return frames / rate, rate
 
 
@@ -382,6 +394,22 @@ def _audio_quality(manifest: dict, job_dir: Path, job_id: str,
     warnings = _quality_count(manifest.get("warnings_count"), "warnings_count")
     if total != len(items) or processed != total or total != len(tts_manifest["items"]):
         raise RuntimeError("Audio QA item counts do not match the TTS manifest.")
+    wav_path = _job_artifact(job_dir, manifest.get("output_wav"), "Audio QA")
+    audio_duration, sample_rate = _wav_duration(wav_path, "Audio QA")
+    wav_params = manifest.get("wav_params")
+    if not isinstance(wav_params, dict):
+        raise RuntimeError("Audio QA manifest is missing wav_params.")
+    for field in ("nchannels", "sampwidth", "framerate"):
+        _quality_count(wav_params.get(field), f"wav_params.{field}")
+        if wav_params[field] == 0:
+            raise RuntimeError(f"Audio QA manifest has invalid wav_params.{field}.")
+    with wave.open(str(wav_path), "rb") as wav:
+        if (wav.getnchannels() != wav_params["nchannels"]
+                or wav.getsampwidth() != wav_params["sampwidth"]
+                or wav.getframerate() != wav_params["framerate"]
+                or wav.getframerate() != sample_rate):
+            raise RuntimeError("Audio QA WAV properties do not match the manifest.")
+    time_tolerance = 1 / sample_rate
     clipped_count = overflow_count = warning_items = 0
     latest_end = 0.0
     for index, (item, tts_item) in enumerate(zip(items, tts_manifest["items"]), start=1):
@@ -419,26 +447,28 @@ def _audio_quality(manifest: dict, job_dir: Path, job_id: str,
             raise RuntimeError(f"Audio QA item {index} has invalid timing.")
         if item["target_start"] != tts_item.get("start") or item["target_end"] != tts_item.get("end"):
             raise RuntimeError(f"Audio QA item {index} has mismatched target timing.")
+        if abs(item["actual_start"] - item["target_start"]) > time_tolerance:
+            raise RuntimeError(f"Audio QA item {index} is misplaced on the timeline.")
+        actual_tts_duration = item.get("actual_tts_duration")
+        if not _quality_number(actual_tts_duration) or actual_tts_duration < 0:
+            raise RuntimeError(f"Audio QA item {index} has an invalid actual_tts_duration.")
+        actual_duration = item["actual_end"] - item["actual_start"]
+        if abs(actual_duration - actual_tts_duration) > time_tolerance:
+            raise RuntimeError(f"Audio QA item {index} has inconsistent actual speech duration.")
+        if tts_item["status"] == "skipped_empty":
+            if (timing_status != "skipped_empty" or actual_tts_duration != 0
+                    or abs(item["actual_end"] - item["actual_start"]) > time_tolerance):
+                raise RuntimeError(f"Audio QA empty item {index} has invalid timing.")
+        elif (not clipped and (
+                not _quality_number(tts_item.get("final_tts_duration"))
+                or actual_tts_duration <= 0
+                or abs(actual_tts_duration - tts_item["final_tts_duration"]) > time_tolerance)):
+            raise RuntimeError(f"Audio QA item {index} does not match the TTS duration.")
         latest_end = max(latest_end, item["actual_end"])
         if clipped != (timing_status == "overflow_clipped"):
             raise RuntimeError(f"Audio QA item {index} has inconsistent clipped/timing status.")
     if warnings != warning_items or warnings != clipped_count or overflow_count != clipped_count:
         raise RuntimeError("Audio QA warning aggregates do not match manifest items.")
-    wav_path = _job_artifact(job_dir, manifest.get("output_wav"), "Audio QA")
-    audio_duration, sample_rate = _wav_duration(wav_path, "Audio QA")
-    wav_params = manifest.get("wav_params")
-    if not isinstance(wav_params, dict):
-        raise RuntimeError("Audio QA manifest is missing wav_params.")
-    for field in ("nchannels", "sampwidth", "framerate"):
-        _quality_count(wav_params.get(field), f"wav_params.{field}")
-        if wav_params[field] == 0:
-            raise RuntimeError(f"Audio QA manifest has invalid wav_params.{field}.")
-    with wave.open(str(wav_path), "rb") as wav:
-        if (wav.getnchannels() != wav_params["nchannels"]
-                or wav.getsampwidth() != wav_params["sampwidth"]
-                or wav.getframerate() != wav_params["framerate"]
-                or wav.getframerate() != sample_rate):
-            raise RuntimeError("Audio QA WAV properties do not match the manifest.")
     if audio_duration + 1 / sample_rate < latest_end:
         raise RuntimeError("Audio QA output WAV is shorter than its item timeline.")
     qa = {"warnings_count": warnings, "clipped_count": clipped_count,
@@ -637,7 +667,9 @@ def run(url: str, *, output_dir: str = "output", voice: str = MALE_VOICE,
             "Repair": lambda: repair_translations(retry_path=paths.duration_retry_required_path,
                 input_dir=paths.translation_input_dir, output_dir=paths.translation_output_dir,
                 manifest_path=paths.translation_manifest_path, rules_path=REPO_ROOT / "docs/translation_mode.md",
-                model=translation_model),
+                model=translation_model,
+                context_title=(_json(paths.job_json_path).get("title")
+                               if paths.job_json_path.exists() else None)),
             "Audio": lambda: audio.main(common),
             "Mux": lambda: mux.mux_job(job_id=job_id, output_dir=output_dir, quiet=True,
                                          compatibility_result=compatibility_result),

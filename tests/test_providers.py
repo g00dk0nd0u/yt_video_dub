@@ -271,6 +271,49 @@ def test_codex_partial_resume_keeps_old_outputs_and_reuses_successful_cache(tmp_
     assert json.loads((output_dir / "chunk_0001.txt").read_text())["text"] == "new translation"
 
 
+def test_repaired_translation_is_preserved_by_later_cache_resume(tmp_path, monkeypatch):
+    from providers.translation import codex_cli
+
+    input_dir, output_dir, manifest, rules, source = _translation_job(tmp_path)
+    monkeypatch.setattr(codex_cli.shutil, "which", lambda _: "/usr/bin/codex")
+
+    def initial_runner(command, **kwargs):
+        workspace = Path(kwargs["cwd"])
+        (workspace / "output/chunk_0001.txt").write_text(
+            json.dumps(dict(source, text="初訳")) + "\n", encoding="utf-8")
+        return type("Result", (), {"returncode": 0})()
+
+    codex_cli.translate_job(input_dir=input_dir, output_dir=output_dir,
+                            manifest_path=manifest, rules_path=rules, runner=initial_runner,
+                            context_title="Title")
+    retry_path = tmp_path / "retry.jsonl"
+    retry_path.write_text(json.dumps({"segment_id": "u1", "target_chars": 5}) + "\n")
+    repair_input = {}
+
+    def repair_runner(command, **kwargs):
+        workspace = Path(kwargs["cwd"])
+        rows = codex_cli.load_jsonl(workspace / "input/duration_retry_required.jsonl")
+        repair_input.update(rows[0])
+        (workspace / "output/duration_retry_required.jsonl").write_text(
+            json.dumps(dict(rows[0], text="修正版"), ensure_ascii=False) + "\n",
+            encoding="utf-8")
+        return type("Result", (), {"returncode": 0})()
+
+    codex_cli.repair_translations(
+        retry_path=retry_path, input_dir=input_dir, output_dir=output_dir,
+        manifest_path=manifest, rules_path=rules, runner=repair_runner, context_title="Title",
+    )
+    assert repair_input["source_text"] == "hello"
+    assert repair_input["text"] == "初訳"
+    resumed = codex_cli.translate_job(
+        input_dir=input_dir, output_dir=output_dir, manifest_path=manifest, rules_path=rules,
+        runner=lambda *_args, **_kwargs: pytest.fail("repaired cache should be reused"),
+        context_title="Title",
+    )
+    assert resumed["cache_hits"] == 1
+    assert json.loads((output_dir / "chunk_0001.txt").read_text())["text"] == "修正版"
+
+
 @pytest.mark.parametrize("model", ["gpt-6.2-sol", "future-model-test"])
 def test_codex_model_is_passed_as_argv_and_recorded(tmp_path, monkeypatch, model):
     from providers.translation import codex_cli

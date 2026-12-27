@@ -31,7 +31,7 @@ def _deduplicate(
     old = [_key(item["token"]) for item in existing]
     new = [_key(token) for token in incoming]
     limit = min(len(old), len(new), 40)
-    for size in range(limit, 2, -1):
+    for size in range(limit, 1, -1):
         matched = existing[-size:]
         rolling_overlap = all(
             start < item["caption_end"] and end > item["caption_start"]

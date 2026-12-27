@@ -57,7 +57,8 @@ def _quality_fixtures(tmp_path):
         "items": [{
             "index": 1, "segment_id": "u1", "status": "generated",
             "target_start": 0.0, "target_end": 1.0, "actual_start": 0.0,
-            "actual_end": 0.5, "timing_status": "ok", "clipped": False, "warning": None,
+            "actual_end": 0.5, "actual_tts_duration": 0.5,
+            "timing_status": "ok", "clipped": False, "warning": None,
         }],
     }
     return job_dir, tts, audio
@@ -76,7 +77,7 @@ def test_valid_tts_and_audio_manifests_pass(tmp_path):
 
 @pytest.mark.parametrize("mutation", [
     "missing_schema", "missing_metrics", "missing_items", "mismatched_id", "wrong_count",
-    "missing_wav", "wrong_duration", "aggregate",
+    "missing_wav", "wrong_duration", "truncated_wav", "aggregate",
 ])
 def test_tts_quality_rejects_missing_invalid_or_inconsistent_data(tmp_path, mutation):
     module = _runner()
@@ -96,6 +97,9 @@ def test_tts_quality_rejects_missing_invalid_or_inconsistent_data(tmp_path, muta
         (job_dir / tts["items"][0]["wav_path"]).unlink()
     elif mutation == "wrong_duration":
         tts["items"][0]["final_tts_duration"] = 0.75
+    elif mutation == "truncated_wav":
+        wav_path = job_dir / tts["items"][0]["wav_path"]
+        wav_path.write_bytes(wav_path.read_bytes()[:-100])
     elif mutation == "aggregate":
         tts["run_metrics"]["fit_ok_count"] = 0
     with pytest.raises(RuntimeError):
@@ -104,7 +108,7 @@ def test_tts_quality_rejects_missing_invalid_or_inconsistent_data(tmp_path, muta
 
 @pytest.mark.parametrize("mutation", [
     "missing_schema", "missing_manifest_value", "missing_item_status", "invalid_clipped",
-    "warning_mismatch", "missing_output_wav", "wrong_id",
+    "warning_mismatch", "missing_output_wav", "wrong_id", "zero_duration", "misplaced",
 ])
 def test_audio_quality_rejects_missing_invalid_or_inconsistent_data(tmp_path, mutation):
     module = _runner()
@@ -124,6 +128,12 @@ def test_audio_quality_rejects_missing_invalid_or_inconsistent_data(tmp_path, mu
         (job_dir / audio["output_wav"]).unlink()
     elif mutation == "wrong_id":
         audio["items"][0]["segment_id"] = "other"
+    elif mutation == "zero_duration":
+        audio["items"][0]["actual_end"] = 0.0
+        audio["items"][0]["actual_tts_duration"] = 0.0
+    elif mutation == "misplaced":
+        audio["items"][0]["actual_start"] = 0.2
+        audio["items"][0]["actual_end"] = 0.7
     with pytest.raises(RuntimeError):
         module._audio_quality(audio, job_dir, "job", tts)
 

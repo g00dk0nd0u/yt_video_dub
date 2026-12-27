@@ -45,14 +45,19 @@ def test_manual_captions_preserve_repeated_words_and_phrases():
 
 def test_generated_short_overlap_does_not_delete_independent_speech():
     raw = [
-        _segment(1, 0, 2, "Is that right?"),
-        _segment(2, 1, 3, "Right."),
-        _segment(3, 4, 5, "Same sentence."),
-        _segment(4, 9, 10, "Same sentence."),
+        _segment(1, 0, 2, "We build"),
+        _segment(2, 1, 3, "We build systems."),
+        _segment(3, 4, 6, "Is that right?"),
+        _segment(4, 5, 7, "Right."),
+        _segment(5, 8, 10, "on the"),
+        _segment(6, 9, 11, "the new"),
+        _segment(7, 13, 15, "Same sentence."),
+        _segment(8, 20, 22, "Same sentence."),
     ]
     units = normalize_segments(raw, is_generated=True, min_tts_unit_seconds=0)
     assert " ".join(unit["source_text"] for unit in units) == (
-        "Is that right? Right. Same sentence. Same sentence."
+        "We build systems. Is that right? Right. on the the new "
+        "Same sentence. Same sentence."
     )
 
 

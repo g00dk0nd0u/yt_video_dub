@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import json
 import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -28,6 +28,49 @@ def _task_text() -> str:
         "Change only text from English to concise natural spoken Japanese. "
         "Do not write commentary or any other files."
     )
+
+
+def _chunk_context(
+    chunk_names: list[str],
+    original_sources: dict[str, list[dict]],
+    index: int,
+    name: str,
+    title: str | None,
+) -> dict:
+    previous_rows = original_sources[chunk_names[index - 2]][-2:] if index > 1 else []
+    next_rows = original_sources[chunk_names[index]][:2] if index < len(chunk_names) else []
+    return {
+        "title": title,
+        "previous_source": [
+            {"segment_id": row.get("segment_id"), "text": row.get("text")} for row in previous_rows
+        ],
+        "next_source": [
+            {"segment_id": row.get("segment_id"), "text": row.get("text")} for row in next_rows
+        ],
+        "target_chunk": name,
+    }
+
+
+def _chunk_fingerprint(
+    name: str,
+    source_path: Path,
+    row_count: int,
+    model: str,
+    rules_hash: str,
+    context: dict,
+) -> str:
+    payload = {
+        "schema": 1,
+        "source": hashlib.sha256(source_path.read_bytes()).hexdigest(),
+        "model": model,
+        "rules": rules_hash,
+        "context": context,
+        "settings": {"max_segments": row_count, "context_window": 2},
+        "task": _task_text(),
+    }
+    return hashlib.sha256(json.dumps(
+        payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")).hexdigest()
 
 
 def _atomic_write(path: Path, content: str) -> None:
@@ -96,32 +139,10 @@ def translate_job(
         shutil.copy2(rules_path, workspace / "translation_mode.md")
         validated: dict[str, str] = {}
         for index, name in enumerate(chunk_names, start=1):
-            previous_rows = original_sources[chunk_names[index - 2]][-2:] if index > 1 else []
-            next_rows = original_sources[chunk_names[index]][:2] if index < len(chunk_names) else []
-            context = {
-                "title": context_title,
-                "previous_source": [
-                    {"segment_id": row.get("segment_id"), "text": row.get("text")}
-                    for row in previous_rows
-                ],
-                "next_source": [
-                    {"segment_id": row.get("segment_id"), "text": row.get("text")}
-                    for row in next_rows
-                ],
-                "target_chunk": name,
-            }
-            fingerprint_payload = {
-                "schema": 1,
-                "source": hashlib.sha256((input_dir / name).read_bytes()).hexdigest(),
-                "model": model,
-                "rules": rules_hash,
-                "context": context,
-                "settings": {"max_segments": len(original_sources[name]), "context_window": 2},
-                "task": _task_text(),
-            }
-            fingerprint = hashlib.sha256(json.dumps(
-                fingerprint_payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
-            ).encode("utf-8")).hexdigest()
+            context = _chunk_context(chunk_names, original_sources, index, name, context_title)
+            fingerprint = _chunk_fingerprint(
+                name, input_dir / name, len(original_sources[name]), model, rules_hash, context
+            )
             cache_path = cache_dir / f"{name}.json"
             try:
                 cached = json.loads(cache_path.read_text(encoding="utf-8"))
@@ -198,6 +219,7 @@ def repair_translations(
     rules_path: Path, codex_bin: str = "codex",
     runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
     model: str | None = None,
+    context_title: str | None = None,
 ) -> list[dict]:
     """Atomically replace only requested texts, after strict timing/ID validation."""
     executable = shutil.which(codex_bin)
@@ -210,13 +232,14 @@ def repair_translations(
         return []
     manifest = load_manifest(manifest_path)
     chunks = [chunk["file"] for chunk in manifest["chunks"]]
+    if len(chunks) != len(set(chunks)) or any(Path(name).name != name for name in chunks):
+        raise CodexTranslationError("Translation manifest contains duplicate or unsafe chunk filenames.")
     current = {name: load_jsonl(output_dir / name) for name in chunks}
+    original_sources = {name: load_jsonl(input_dir / name) for name in chunks}
     selected = [item for name in chunks for item in current[name] if item.get("segment_id") in requested]
     if {item["segment_id"] for item in selected} != set(requested):
         raise CodexTranslationError("Repair segment IDs do not match translation output.")
-    source_by_id = {
-        row["segment_id"]: row for name in chunks for row in load_jsonl(input_dir / name)
-    }
+    source_by_id = {row["segment_id"]: row for name in chunks for row in original_sources[name]}
     if not set(requested).issubset(source_by_id):
         raise CodexTranslationError("Repair segment IDs do not match source translation input.")
     with tempfile.TemporaryDirectory(prefix="yt_video_dub_repair_") as temporary:
@@ -271,7 +294,27 @@ def repair_translations(
                                     "text_after": row["text"],
                                     "target_chars": requested[row["segment_id"]].get("target_chars")})
             (staged / name).write_text("".join(json.dumps(x, ensure_ascii=False) + "\n" for x in rows), encoding="utf-8")
-        for name in chunks:
-            (staged / name).replace(output_dir / name)
-        shutil.rmtree(staged, ignore_errors=True)
+        changed_names = {
+            name for name in chunks
+            if any(row.get("segment_id") in repaired_by_id for row in current[name])
+        }
+        rules_hash = hashlib.sha256(rules_path.read_bytes()).hexdigest()
+        try:
+            for index, name in enumerate(chunks, start=1):
+                if name not in changed_names:
+                    continue
+                context = _chunk_context(chunks, original_sources, index, name, context_title)
+                fingerprint = _chunk_fingerprint(
+                    name, input_dir / name, len(original_sources[name]), model,
+                    rules_hash, context,
+                )
+                cache_content = (staged / name).read_text(encoding="utf-8")
+                _atomic_write(output_dir / ".codex_cache" / f"{name}.json", json.dumps(
+                    {"fingerprint": fingerprint, "content": cache_content},
+                    ensure_ascii=False, separators=(",", ":"),
+                ) + "\n")
+            for name in chunks:
+                os.replace(staged / name, output_dir / name)
+        finally:
+            shutil.rmtree(staged, ignore_errors=True)
     return changes
